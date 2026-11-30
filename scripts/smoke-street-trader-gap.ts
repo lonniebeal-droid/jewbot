@@ -73,6 +73,9 @@ async function testThreeFixtures() {
       expect(taught.mode === 'keyword', `${fixture.heading} used the keyword fallback`);
       expect(taught.heading === fixture.heading, `cited ${taught.heading}, expected ${fixture.heading}`);
       expect(taught.text.includes(`Cited section: ${fixture.heading}`), 'section is cited in the reply');
+      if (fixture.heading.startsWith('MODULE 4')) {
+        expect(taught.text.includes('reportfraud.ftc.gov'), 'fraud answer cites the FTC report link');
+      }
       expect(taught.disclaimer === STREET_DISCLAIMER, 'disclaimer constant');
       expect(noFinancialGuarantee(taught.text), `fixture leaked advice: ${fixture.heading}`);
       const receipt = appendDriveLog({ task: fixture.question, kind: 'RECEIPT', section: taught.heading }, log);
@@ -98,6 +101,13 @@ async function testThreeFixtures() {
     else process.env.JEWBOT_STREET_DRIVE_LOG = saved;
     fs.rmSync(log, { force: true });
   }
+}
+
+async function testKeywordInvestingVsTrading() {
+  const taught = await teachFromCurriculum('What is the difference between investing and trading?', { embed: null });
+  expect(taught.mode === 'keyword', 'investing-vs-trading used the keyword fallback');
+  expect(taught.heading === 'MODULE 0 — REAL TALK FIRST', `cited ${taught.heading}, expected MODULE 0`);
+  expect(taught.text.includes('Investing'), 'answer names investing');
 }
 
 async function testOfflineDoesNotCallCloud() {
@@ -145,6 +155,7 @@ async function testOfflineDoesNotCallCloud() {
 
 async function main() {
   await testThreeFixtures();
+  await testKeywordInvestingVsTrading();
   await testOfflineDoesNotCallCloud();
   console.log('smoke-street-trader-gap: PASS');
 }
