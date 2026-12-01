@@ -40,6 +40,7 @@ const BOOSTS: Array<{ re: RegExp; heading: RegExp; weight: number }> = [
   { re: /\bcandle\b|support|resistance|\bfloor\b|\bceiling\b|\bvolume\b/, heading: /^MODULE 3\b/, weight: 18 },
   { re: /\bscam\b|guaranteed|signal group|pump-and-dump|pump and dump/, heading: /^MODULE 4\b/, weight: 24 },
   { re: /paper trade|while driving|hands-free|\bjournal\b|10:00/, heading: /^MODULE 5\b/, weight: 16 },
+  { re: /investing[\s\S]{0,40}trading|trading[\s\S]{0,40}investing/, heading: /^MODULE 0\b/, weight: 24 },
 ];
 
 let cached: CurriculumSection[] | undefined;
@@ -63,9 +64,34 @@ export function loadCurriculum(): CurriculumSection[] {
   return sections;
 }
 
+// Common question words carry no signal about which module answers the
+// question, and substring matching lets them hit inside unrelated words
+// ("the" inside "together"). Score whole content words only (Devin flag
+// on PR #43: "What is the difference between investing and trading?"
+// cited Module 6 Practice Drills instead of Module 0).
+const STOPWORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'of', 'to', 'in', 'on', 'for', 'with',
+  'how', 'what', 'when', 'where', 'why', 'who', 'which', 'does', 'do',
+  'did', 'is', 'are', 'was', 'were', 'can', 'could', 'should', 'would',
+  'you', 'your', 'i', 'me', 'my', 'it', 'its', 'this', 'that', 'these',
+  'those', 'between', 'about', 'tell', 'explain', 'please', 'than', 'then',
+  'there', 'here', 'from', 'into', 'over', 'under', 'after', 'before',
+]);
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function countWholeWord(haystack: string, word: string): number {
+  const matches = haystack.match(new RegExp(`\\b${escapeRegExp(word)}\\b`, 'g'));
+  return matches ? matches.length : 0;
+}
+
 function tokens(question: string): string[] {
   const found = question.toLowerCase().match(/[a-z0-9%:+-]+/g) || [];
-  return found.filter((word) => word.length > 2 || word === '1%' || word === '2:1');
+  return found.filter(
+    (word) => (word.length > 2 || word === '1%' || word === '2:1') && !STOPWORDS.has(word),
+  );
 }
 
 export function keywordScore(question: string, section: CurriculumSection): number {
@@ -74,9 +100,8 @@ export function keywordScore(question: string, section: CurriculumSection): numb
   const body = section.body.toLowerCase();
   let score = 0;
   for (const word of tokens(question)) {
-    if (heading.includes(word)) score += 6;
-    const hits = body.split(word).length - 1;
-    score += Math.min(Math.max(hits, 0), 6);
+    if (countWholeWord(heading, word) > 0) score += 6;
+    score += Math.min(countWholeWord(body, word), 6);
   }
   for (const boost of BOOSTS) {
     if (boost.re.test(q) && boost.heading.test(section.heading)) score += boost.weight;
@@ -95,6 +120,43 @@ function bestKeyword(question: string, sections: CurriculumSection[]): Curriculu
     }
   }
   return { section: pick, score, mode: 'keyword' };
+}
+
+function splitSubsections(body: string): Array<{ heading: string; body: string }> {
+  const text = body.replace(/^##[^\n]*\n/, '').trim();
+  const parts = text.split(/^### /m).filter((part) => part.trim().length > 0);
+  if (parts.length <= 1) return [{ heading: '', body: text }];
+  return parts.map((part) => {
+    const newline = part.indexOf('\n');
+    const heading = (newline === -1 ? part : part.slice(0, newline)).trim();
+    const subBody = (newline === -1 ? '' : part.slice(newline + 1)).trim();
+    return { heading, body: subBody };
+  });
+}
+
+// Pick the subsection of the winning module that best answers the question,
+// instead of always excerpting the module's opening (Devin flag on PR #43:
+// the fraud question cited Module 4's signal-groups opening, not the
+// reporting links in 4.9). When the question asks where to report, the
+// reporting subsection wins outright. Falls back to the module opening
+// when no subsection scores.
+function pickExcerpt(question: string, section: CurriculumSection): string {
+  const subsections = splitSubsections(section.body);
+  if (subsections.length <= 1) return subsections[0]?.body.slice(0, 700) || '';
+  const asksToReport = /\breport\b|\bcomplaint\b/i.test(question);
+  let best = subsections[0];
+  let bestScore = -1;
+  for (const sub of subsections) {
+    let score = keywordScore(question, { file: section.file, heading: sub.heading, body: sub.body });
+    if (asksToReport && /report/i.test(sub.heading)) score += 12;
+    if (score > bestScore) {
+      bestScore = score;
+      best = sub;
+    }
+  }
+  if (bestScore <= 0) return subsections[0].body.slice(0, 700);
+  const text = best.heading ? `${best.heading}\n\n${best.body}` : best.body;
+  return text.trim().slice(0, 700);
 }
 
 function rankedEmbeddings(questionVector: number[], rows: number[][], sections: CurriculumSection[]): CurriculumHit | null {
@@ -145,7 +207,7 @@ export async function teachFromCurriculum(
   options?: { embed?: CurriculumEmbed | null; host?: string },
 ): Promise<TeachResult> {
   const hit = await retrieveCurriculum(question, options);
-  const excerpt = hit.section.body.replace(/^##[^\n]*\n/, '').trim().slice(0, 700);
+  const excerpt = pickExcerpt(question, hit.section);
   const text = [
     STREET_DISCLAIMER,
     '',
