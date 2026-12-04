@@ -49,6 +49,15 @@ async function main() {
 
   const run = async (accept: boolean) => {
     const messages: SessionMessage[] = [];
+    let pending: {
+      kind: 'edit';
+      id: string;
+      path: string;
+      original?: string;
+      proposed?: string;
+      unifiedDiff: string;
+      createdAt: string;
+    } | null = null;
     const agent = new AgentLoop({
       files: new FileWorkspace(root),
       terminal: defaultTerminal,
@@ -61,21 +70,15 @@ async function main() {
       confirmEdit: async (req) => {
         diff = req.unifiedDiff;
         log.push(`PREVIEW ${req.path}\n${req.unifiedDiff}`);
-        saveSession(root, {
-          version: 1,
-          messages,
-          pending: {
-            kind: 'edit',
-            id: req.editId,
-            path: req.path,
-            original: req.original,
-            proposed: req.proposed,
-            unifiedDiff: req.unifiedDiff,
-            createdAt: new Date().toISOString(),
-          },
-          agent: { status: 'awaiting-approval', goal },
-          updatedAt: new Date().toISOString(),
-        });
+        pending = {
+          kind: 'edit',
+          id: req.editId,
+          path: req.path,
+          original: req.original,
+          proposed: req.proposed,
+          unifiedDiff: req.unifiedDiff,
+          createdAt: new Date().toISOString(),
+        };
         log.push(accept ? 'APPROVE' : 'REJECT');
         return accept;
       },
@@ -92,10 +95,19 @@ async function main() {
         messages.push({ role: 'assistant', content: ev.text, at: new Date().toISOString() });
       }
     }
+    saveSession(root, {
+      version: 1,
+      messages,
+      pending: accept ? null : pending,
+      agent: { status: accept ? 'applied' : 'awaiting-approval', goal },
+      updatedAt: new Date().toISOString(),
+    });
     const saved = loadSession(root);
+    expect(messages.length > 0, 'the run recorded no history');
     expect(saved.messages.length === messages.length, `session reload lost history (${saved.messages.length} vs ${messages.length})`);
     expect(saved.messages.every((message, index) => message.content === messages[index].content), 'reloaded history text differs');
     expect(saved.agent.goal === goal, 'reloaded goal differs');
+    if (!accept) expect(saved.pending?.unifiedDiff === diff, 'reloaded pending diff differs');
   };
 
   try {
