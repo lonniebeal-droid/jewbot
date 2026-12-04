@@ -5,7 +5,7 @@
  */
 
 import { chatStream, ChatMessage, defaultOllamaConfig, OllamaConfig } from '../llm';
-import { DiffPreview, EditSpec, FileWorkspace, SecretPathError } from '../files';
+import { DiffPreview, EditSpec, FileWorkspace, looksSecretPath, SecretPathError } from '../files';
 import { formatTerminalObservation, TerminalResult, TerminalSession } from '../terminal';
 import { checkFleet, formatFleetHealth, formatFleetList, listFleet } from '../fleet-triage';
 import { formatSemanticSearch, semanticSearch } from '../semantic';
@@ -402,7 +402,7 @@ export class AgentLoop {
         case 'rename_file':
           return await this.observeRename(tool, signal);
         case 'remote_read':
-          return await this.observeRemoteRead(tool);
+          return await this.observeRemoteRead(tool, signal);
         case 'remote_write':
           return await this.observeRemoteWrite(tool, signal);
         case 'run_terminal':
@@ -586,6 +586,7 @@ export class AgentLoop {
     } catch (err) {
       return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
     }
+    this.deps.onEditApplied?.(preview.editId, this.deps.files);
     return `APPLIED delete:\n${preview.unifiedDiff}`;
   }
 
@@ -606,14 +607,29 @@ export class AgentLoop {
     } catch (err) {
       return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
     }
+    this.deps.onEditApplied?.(preview.editId, this.deps.files);
     return `APPLIED rename ${preview.renameFrom} -> ${preview.filePath}`;
   }
 
-  private async observeRemoteRead(tool: AgentToolCall): Promise<string> {
+  private async confirmRemoteSecret(rel: string, signal?: AbortSignal): Promise<string | null> {
+    if (!looksSecretPath(rel)) return null;
+    if (signal?.aborted || !this.deps.confirmSecret) {
+      return `REFUSED: secret path ${rel} was not opened. The owner did not confirm.`;
+    }
+    const approved = await this.deps.confirmSecret({ path: rel, reason: `Remote read or write of ${rel}` });
+    if (!approved || signal?.aborted) {
+      return `REFUSED: secret path ${rel} was not opened. The owner did not confirm.`;
+    }
+    return null;
+  }
+
+  private async observeRemoteRead(tool: AgentToolCall, signal?: AbortSignal): Promise<string> {
     const host = String(tool.args.host ?? '').trim();
     const root = String(tool.args.root ?? '').trim();
     const rel = String(tool.args.path ?? '').trim();
     if (!host || !root || !rel) return 'ERROR: remote_read requires host, root, and path';
+    const refused = await this.confirmRemoteSecret(rel, signal);
+    if (refused) return refused;
     const client = this.deps.ssh.clientFor(host);
     if (!client) return `ERROR: Not connected to "${host}". Call ssh_connect first.`;
     try {
@@ -629,6 +645,8 @@ export class AgentLoop {
     const rel = String(tool.args.path ?? '').trim();
     const content = String(tool.args.content ?? '');
     if (!host || !root || !rel) return 'ERROR: remote_write requires host, root, and path';
+    const refused = await this.confirmRemoteSecret(rel, signal);
+    if (refused) return refused;
     const client = this.deps.ssh.clientFor(host);
     if (!client) return `ERROR: Not connected to "${host}". Call ssh_connect first.`;
     try {

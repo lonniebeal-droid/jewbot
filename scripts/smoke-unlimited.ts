@@ -64,6 +64,29 @@ async function main() {
   const rename = await files.previewRename('keep.txt', 'kept.txt');
   expect(rename.kind === 'rename' && rename.unifiedDiff.includes('rename keep.txt -> kept.txt'), 'rename preview names both paths');
   expect(await fs.readFile(path.join(root, 'keep.txt'), 'utf8') === 'keep\n', 'rename preview did not move');
+  await files.applyRename(rename, true);
+  expect(await fs.readFile(path.join(root, 'kept.txt'), 'utf8') === 'keep\n', 'accepted rename moved the file');
+  const undone = await files.undoEdit(rename.editId);
+  expect(undone.action === 'restored', 'undo rename');
+  expect(await fs.readFile(path.join(root, 'keep.txt'), 'utf8') === 'keep\n', 'undo put the file back');
+  const removal = await files.previewRemove('keep.txt');
+  await files.applyRemove(removal, true);
+  let gone = false;
+  try {
+    await fs.stat(path.join(root, 'keep.txt'));
+  } catch {
+    gone = true;
+  }
+  expect(gone, 'accepted delete removed the file');
+  await files.undoEdit(removal.editId);
+  expect(await fs.readFile(path.join(root, 'keep.txt'), 'utf8') === 'keep\n', 'undo delete restored the bytes');
+  let blockedRename = false;
+  try {
+    await files.previewRename('keep.txt', '.git/keep.txt');
+  } catch (err) {
+    blockedRename = /Refusing to rename/.test(err instanceof Error ? err.message : String(err));
+  }
+  expect(blockedRename, 'rename into .git is refused');
 
   saveSession(root, {
     version: 1,
@@ -100,6 +123,31 @@ async function main() {
     const observation = result.steps.map((step) => step.observation || '').join('\n');
     expect(observation.includes('REJECTED'), observation);
     expect(await fs.readFile(path.join(root, 'keep.txt'), 'utf8') === 'keep\n', 'agent reject left the file');
+    globalThis.fetch = async () => new Response(ndjson('{"tool":"remote_read","args":{"host":"pi","root":"/srv","path":".env"}}'), { status: 200 });
+    const ssh = {
+      clientFor: () => ({
+        sftp(cb: (err: Error | undefined, sftp: unknown) => void) {
+          cb(undefined, {
+            readdir(_p: string, done: (err?: Error) => void) { done(); },
+            readFile(_p: string, done: (err: Error | undefined, data?: Buffer) => void) { done(undefined, Buffer.from('SECRET=1\n')); },
+            writeFile(_p: string, _d: Buffer, done: (err?: Error) => void) { done(); },
+            stat(_p: string, done: (err?: Error) => void) { done(new Error('no such file')); },
+          });
+        },
+      }),
+    };
+    const remoteAgent = new AgentLoop({
+      files,
+      terminal: defaultTerminal,
+      ssh: ssh as unknown as typeof defaultSshManager,
+      context: new ContextIndexer(root),
+      llm: { host: 'http://127.0.0.1:11434', model: 'test', allowPaidApis: false },
+      maxSteps: 1,
+    });
+    const remote = await remoteAgent.run('read the remote env');
+    const remoteObs = remote.steps.map((step) => step.observation || '').join('\n');
+    expect(remoteObs.includes('REFUSED'), remoteObs);
+    expect(!remoteObs.includes('SECRET=1'), 'secret bytes were returned');
   } finally {
     globalThis.fetch = original;
     await fs.rm(root, { recursive: true, force: true });

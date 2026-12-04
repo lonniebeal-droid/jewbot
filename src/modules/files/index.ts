@@ -94,10 +94,19 @@ interface UndoRecord {
   previous: string | null;
   written: string;
   secret: boolean;
+  kind?: 'write' | 'delete' | 'rename';
+  movedFrom?: string;
 }
 
 function toPosix(rel: string): string {
   return rel.split(path.sep).join('/');
+}
+
+export function looksSecretPath(rel: string): boolean {
+  const posix = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!posix || posix === '.') return false;
+  if (pathIgnored(ignore().add(HARD_IGNORE), posix, false)) return true;
+  return pathIgnored(ignore().add(SECRET_IGNORE), posix, false);
 }
 
 function pathIgnored(ig: ReturnType<typeof ignore>, relFromRoot: string, isDir: boolean): boolean {
@@ -294,7 +303,17 @@ export class FileWorkspace {
     const abs = await this.resolveInside(preview.filePath);
     const current = await fs.readFile(abs, 'utf8');
     if (current !== preview.original) throw new Error(`File changed since the diff preview: ${preview.filePath}`);
+    const relFromRoot = await this.canonicalRel(abs);
+    const access = await this.classify(relFromRoot, false);
+    if (access === 'blocked') throw new Error(`Refusing to delete ${preview.filePath}`);
     await fs.unlink(abs);
+    this.rememberUndo(preview.editId, {
+      filePath: toPosix(relFromRoot),
+      previous: preview.original,
+      written: '',
+      secret: access === 'secret',
+      kind: 'delete',
+    });
   }
 
   /** Diff of a rename. Does not move the file. */
@@ -304,6 +323,10 @@ export class FileWorkspace {
     const dest = toPosix(to);
     if (source === dest) throw new Error('Rename source and destination are the same');
     const destAbs = await this.resolveInside(to);
+    const destRel = await this.canonicalRel(destAbs);
+    const access = await this.classify(destRel, false);
+    if (access === 'blocked') throw new Error(`Refusing to rename into ${toPosix(destRel)}`);
+    if (access === 'secret') throw new SecretPathError(toPosix(destRel));
     try {
       await fs.stat(destAbs);
       throw new Error(`Rename destination already exists: ${dest}`);
@@ -332,6 +355,11 @@ export class FileWorkspace {
     const toAbs = await this.resolveInside(preview.filePath);
     const current = await fs.readFile(fromAbs, 'utf8');
     if (current !== preview.original) throw new Error(`File changed since the diff preview: ${preview.renameFrom}`);
+    const destRel = await this.canonicalRel(toAbs);
+    const access = await this.classify(destRel, false);
+    const secret = access === 'secret';
+    if (access === 'blocked') throw new Error(`Refusing to rename into ${toPosix(destRel)}`);
+    if (secret) throw new SecretPathError(toPosix(destRel));
     try {
       await fs.stat(toAbs);
       throw new Error(`Rename destination already exists: ${preview.filePath}`);
@@ -340,6 +368,14 @@ export class FileWorkspace {
     }
     await fs.mkdir(path.dirname(toAbs), { recursive: true });
     await fs.rename(fromAbs, toAbs);
+    this.rememberUndo(preview.editId, {
+      filePath: toPosix(destRel),
+      previous: preview.original,
+      written: preview.original,
+      secret,
+      kind: 'rename',
+      movedFrom: preview.renameFrom,
+    });
   }
 
   /** Restore the bytes from a confirmed apply. One shot. Owner-initiated only. */
@@ -355,6 +391,21 @@ export class FileWorkspace {
     if (access === 'secret' && !rec.secret) throw new SecretPathError(display);
 
     const current = await readExistingFile(abs, display);
+    if (rec.kind === 'delete') {
+      if (current.exists) throw new Error(`File changed since the edit was applied: ${display}`);
+      await fs.writeFile(abs, rec.previous ?? '', 'utf8');
+      this.undo.delete(editId);
+      return { filePath: display, action: 'restored' };
+    }
+    if (rec.kind === 'rename' && rec.movedFrom) {
+      if (!current.exists || current.text !== rec.written) {
+        throw new Error(`File changed since the edit was applied: ${display}`);
+      }
+      const fromAbs = await this.resolveInside(rec.movedFrom);
+      await fs.rename(abs, fromAbs);
+      this.undo.delete(editId);
+      return { filePath: rec.movedFrom, action: 'restored' };
+    }
     if (!current.exists || current.text !== rec.written) {
       throw new Error(`File changed since the edit was applied: ${display}`);
     }

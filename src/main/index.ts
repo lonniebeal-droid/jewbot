@@ -58,7 +58,7 @@ const cascade = new CascadeRunner({
 });
 const inflight = new Map<string, AbortController>();
 const pendingConfirms = new Map<string, (approved: boolean) => void>();
-const pendingEdits = new Map<string, (accepted: boolean) => void>();
+const pendingEdits = new Map<string, (accepted: boolean, why?: 'shutdown') => void>();
 const pendingHostKeys = new Map<string, (approved: boolean) => void>();
 const pendingSecrets = new Map<string, (secret: string | null) => void>();
 const undoTargets = new Map<string, FileWorkspace>();
@@ -1440,7 +1440,7 @@ app.on('window-all-closed', () => {
   inflight.clear();
   for (const finish of pendingConfirms.values()) finish(false);
   pendingConfirms.clear();
-  for (const finish of pendingEdits.values()) finish(false);
+  for (const finish of pendingEdits.values()) finish(false, 'shutdown');
   pendingEdits.clear();
   defaultTerminal.killAll();
   cascade.stop();
@@ -1535,16 +1535,18 @@ function requestEditDecision(
 ): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (accepted: boolean) => {
+    const finish = (accepted: boolean, why?: 'shutdown') => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       pendingEdits.delete(req.editId);
       signal.removeEventListener('abort', onAbort);
-      rememberSession({ pending: null, agent: { status: accepted ? 'applied' : 'rejected' } });
+      if (why !== 'shutdown') {
+        rememberSession({ pending: null, agent: { status: accepted ? 'applied' : 'rejected' } });
+      }
       resolve(accepted === true);
     };
-    const onAbort = () => finish(false);
+    const onAbort = () => finish(false, 'shutdown');
     const timer = setTimeout(() => finish(false), process.env.JEWBOT_UI_SMOKE === '1' ? 8_000 : 120_000);
     pendingEdits.set(req.editId, finish);
     rememberSession({ pending: pendingFromEdit(req), agent: { status: 'awaiting-approval' } });
