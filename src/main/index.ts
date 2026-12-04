@@ -31,6 +31,7 @@ import { renderGitCommand, runGit, suggestCommitMessage, type GitAction } from '
 import type { InlineProposal } from '../modules/editor';
 import { ContextIndexer } from '../modules/context';
 import { AgentLoop, AgentStreamEvent, DestructiveConfirmRequest, EditConfirmRequest } from '../modules/agent';
+import { loadSession, saveSession, type PendingApproval, type PersistedSession, type SessionMessage } from '../modules/session/store';
 import { CascadeAgentOutcome, CascadeRunner, CascadeTask } from '../modules/cascade';
 import { assertLocalSpendOnly, defaultSafetyConfig, issueConfirmation, SafetyDecision } from '../modules/safety';
 import { bootModules, listModuleHealth, shutdownModules } from '../modules/plugin';
@@ -57,7 +58,7 @@ const cascade = new CascadeRunner({
 });
 const inflight = new Map<string, AbortController>();
 const pendingConfirms = new Map<string, (approved: boolean) => void>();
-const pendingEdits = new Map<string, (accepted: boolean) => void>();
+const pendingEdits = new Map<string, (accepted: boolean, why?: 'shutdown') => void>();
 const pendingHostKeys = new Map<string, (approved: boolean) => void>();
 const pendingSecrets = new Map<string, (secret: string | null) => void>();
 const undoTargets = new Map<string, FileWorkspace>();
@@ -143,6 +144,11 @@ function createWindow(): void {
             `Boolean(document.querySelector('#monacoEditor .monaco-editor') || document.querySelector('#monacoEditor #editorSurface'))`,
           );
           if (mounted) {
+            const shot = process.env.JEWBOT_SCREENSHOT;
+            if (shot && mainWindow) {
+              const image = await mainWindow.webContents.capturePage();
+              fs.writeFileSync(shot, image.toPNG());
+            }
             finish(0, `JEWBOT_LAUNCH_OK ${app.getVersion()} ${process.platform} ${process.arch} editor`);
             return;
           }
@@ -193,7 +199,7 @@ async function runUiSmoke(win: BrowserWindow): Promise<void> {
         const ids = ['milestone','version','aboutOpen','aboutModal','aboutBody','aboutClose','goal','send','stop','transcript','status','openProject','modeAgent','modeChat','projectRoot','termCommand','termRun','termKill','termOut','confirmModal','confirmYes','confirmNo','confirmCommand','confirmBlurb','sshHost','sshConnect','sshDisconnect','sshHosts','sshSessions','sshOut','sshCommand','sshRun','sshKill','sshState','sshHostModal','sshHostYes','sshHostNo','sshHostFingerprint','sshSecretModal','sshSecretInput','sshSecretOk','cascadeList','cascadeState','cascadeStart','cascadePause','cascadeStop','cascadeTitle','cascadePrompt','cascadeAccept','cascadeAdd','modulesList','modulesState'];
         const missing = ids.filter((id) => !document.getElementById(id));
         const bridge = window.jewbot || {};
-        const hasBridge = ['status','startAgent','startChat','cancelStream','onStreamEvent','pickProjectRoot','terminalStart','terminalConfirm','terminalKill','confirmReply','onTerminalEvent','editReply','editUndo','sshList','sshConnect','sshDisconnect','sshExec','sshConfirm','sshKill','sshHostKeyReply','sshSecretReply','onSshEvent','cascadeList','cascadeAdd','cascadeStart','cascadePause','cascadeStop','cascadeRequeue','cascadeRemove','onCascadeEvent','modulesList'].every((k) => typeof bridge[k] === 'function');
+        const hasBridge = ['status','startAgent','startChat','sessionLoad','sessionSave','sessionResolve','cancelStream','onStreamEvent','pickProjectRoot','terminalStart','terminalConfirm','terminalKill','confirmReply','onTerminalEvent','editReply','editUndo','sshList','sshConnect','sshDisconnect','sshExec','sshConfirm','sshKill','sshHostKeyReply','sshSecretReply','onSshEvent','cascadeList','cascadeAdd','cascadeStart','cascadePause','cascadeStop','cascadeRequeue','cascadeRemove','onCascadeEvent','modulesList'].every((k) => typeof bridge[k] === 'function');
         let status = null;
         let statusError = null;
         try { status = await window.jewbot.status(); }
@@ -890,6 +896,7 @@ app.whenReady().then(async () => {
       terminal: defaultTerminal,
       ssh: defaultSshManager,
       context,
+      voice: 'based-default',
       // One-shot run has no renderer request to round-trip a confirmation
       // through, so ask the owner directly with a native dialog. Cancel is
       // the default: without an explicit "Mark done" nothing is written.
@@ -953,6 +960,7 @@ app.whenReady().then(async () => {
       terminal: defaultTerminal,
       ssh: defaultSshManager,
       context,
+      voice: 'based-default',
       confirmDestructive: (confirmReq) =>
         requestOwnerConfirm(event.sender, req.requestId, confirmReq, ctrl.signal),
       confirmHostKey: (hostReq) => requestHostKey(event.sender, hostReq, ctrl.signal),
@@ -1055,6 +1063,77 @@ app.whenReady().then(async () => {
     const finish = pendingEdits.get(reply.editId);
     if (!finish) return;
     finish(reply.accepted);
+  });
+
+  ipcMain.handle('jewbot:sessionLoad', async () => currentSession());
+
+  ipcMain.handle('jewbot:sessionSave', async (_event, payload: { messages?: SessionMessage[]; goal?: string }) => {
+    const messages = Array.isArray(payload?.messages) ? payload.messages.slice(-40) : currentSession().messages;
+    rememberSession({ messages, agent: { status: 'idle', goal: typeof payload?.goal === 'string' ? payload.goal : undefined } });
+    return { ok: true };
+  });
+
+  ipcMain.handle('jewbot:sessionResolve', async (_event, payload: { accepted?: boolean }) => {
+    const pending = currentSession().pending;
+    if (!pending) return { ok: false, reason: 'No pending approval' };
+    if (payload?.accepted !== true) {
+      rememberSession({ pending: null, agent: { status: 'rejected' } });
+      return { ok: true, applied: false };
+    }
+    try {
+      if (pending.kind === 'delete' && pending.path && pending.original !== undefined) {
+        await files.applyRemove(
+          {
+            editId: pending.id,
+            filePath: pending.path,
+            original: pending.original,
+            proposed: '',
+            unifiedDiff: pending.unifiedDiff || '',
+            created: false,
+            secret: false,
+            unchanged: false,
+            kind: 'delete',
+          },
+          true,
+        );
+      } else if (pending.kind === 'rename' && pending.path && pending.renameFrom && pending.original !== undefined) {
+        await files.applyRename(
+          {
+            editId: pending.id,
+            filePath: pending.path,
+            renameFrom: pending.renameFrom,
+            original: pending.original,
+            proposed: pending.original,
+            unifiedDiff: pending.unifiedDiff || '',
+            created: false,
+            secret: false,
+            unchanged: false,
+            kind: 'rename',
+          },
+          true,
+        );
+      } else if (pending.kind === 'edit' && pending.path && pending.original !== undefined && pending.proposed !== undefined) {
+        await files.applyEdit(
+          {
+            editId: pending.id,
+            filePath: pending.path,
+            original: pending.original,
+            proposed: pending.proposed,
+            unifiedDiff: pending.unifiedDiff || '',
+            created: false,
+            secret: false,
+            unchanged: pending.original === pending.proposed,
+          },
+          true,
+        );
+      } else {
+        return { ok: false, reason: 'This pending approval cannot be applied after a restart' };
+      }
+      rememberSession({ pending: null, agent: { status: 'applied' } });
+      return { ok: true, applied: true };
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
   });
 
   ipcMain.handle('jewbot:editUndo', async (_event, editId: unknown) => {
@@ -1361,7 +1440,7 @@ app.on('window-all-closed', () => {
   inflight.clear();
   for (const finish of pendingConfirms.values()) finish(false);
   pendingConfirms.clear();
-  for (const finish of pendingEdits.values()) finish(false);
+  for (const finish of pendingEdits.values()) finish(false, 'shutdown');
   pendingEdits.clear();
   defaultTerminal.killAll();
   cascade.stop();
@@ -1420,6 +1499,34 @@ async function runUiEditSmoke(sender: WebContents, requestId: string, acceptGoal
   send(sender, { requestId, type: 'done', status: 'done', finalText: accepted ? 'applied' : 'rejected' });
 }
 
+function currentSession(): PersistedSession {
+  return loadSession(files.projectRoot);
+}
+
+function rememberSession(patch: Partial<PersistedSession>): void {
+  const current = currentSession();
+  saveSession(files.projectRoot, {
+    version: 1,
+    messages: patch.messages ?? current.messages,
+    pending: patch.pending === undefined ? current.pending : patch.pending,
+    agent: patch.agent ?? current.agent,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+function pendingFromEdit(req: EditConfirmRequest): PendingApproval {
+  return {
+    kind: req.kind || 'edit',
+    id: req.editId,
+    path: req.path,
+    renameFrom: req.renameFrom,
+    original: req.original,
+    proposed: req.proposed,
+    unifiedDiff: req.unifiedDiff,
+    createdAt: new Date().toISOString(),
+  };
+}
+
 function requestEditDecision(
   sender: WebContents,
   requestId: string,
@@ -1428,17 +1535,21 @@ function requestEditDecision(
 ): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (accepted: boolean) => {
+    const finish = (accepted: boolean, why?: 'shutdown') => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       pendingEdits.delete(req.editId);
       signal.removeEventListener('abort', onAbort);
+      if (why !== 'shutdown') {
+        rememberSession({ pending: null, agent: { status: accepted ? 'applied' : 'rejected' } });
+      }
       resolve(accepted === true);
     };
-    const onAbort = () => finish(false);
+    const onAbort = () => finish(false, 'shutdown');
     const timer = setTimeout(() => finish(false), process.env.JEWBOT_UI_SMOKE === '1' ? 8_000 : 120_000);
     pendingEdits.set(req.editId, finish);
+    rememberSession({ pending: pendingFromEdit(req), agent: { status: 'awaiting-approval' } });
     if (signal.aborted) {
       finish(false);
       return;

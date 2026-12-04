@@ -24,6 +24,10 @@ export interface DiffPreview {
   secret: boolean;
   /** True when proposed bytes already match the file. */
   unchanged: boolean;
+  /** delete and rename use their own apply. A normal write leaves this unset. */
+  kind?: 'delete' | 'rename';
+  /** Source path for a rename preview. */
+  renameFrom?: string;
 }
 
 export interface EditSpec {
@@ -90,10 +94,19 @@ interface UndoRecord {
   previous: string | null;
   written: string;
   secret: boolean;
+  kind?: 'write' | 'delete' | 'rename';
+  movedFrom?: string;
 }
 
 function toPosix(rel: string): string {
   return rel.split(path.sep).join('/');
+}
+
+export function looksSecretPath(rel: string): boolean {
+  const posix = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!posix || posix === '.') return false;
+  if (pathIgnored(ignore().add(HARD_IGNORE), posix, false)) return true;
+  return pathIgnored(ignore().add(SECRET_IGNORE), posix, false);
 }
 
 function pathIgnored(ig: ReturnType<typeof ignore>, relFromRoot: string, isDir: boolean): boolean {
@@ -240,6 +253,9 @@ export class FileWorkspace {
     const access = await this.classify(relFromRoot, false);
     if (access === 'blocked') throw new Error(`Refusing to write gitignored or secret path: ${display}`);
     if ((access === 'secret' || preview.secret) && !opts?.allowSecret) throw new SecretPathError(display);
+    if (preview.kind === 'delete' || preview.kind === 'rename') {
+      throw new Error('This preview is not a content write');
+    }
     if (preview.proposed.includes('\0')) throw new Error(`Refusing to write binary content: ${display}`);
     if (preview.proposed.length > MAX_READ_CHARS) {
       throw new Error(`Refusing to write file larger than ${MAX_READ_CHARS} chars`);
@@ -264,6 +280,104 @@ export class FileWorkspace {
     });
   }
 
+  /** Diff of a delete. Does not unlink. */
+  async previewRemove(rel: string): Promise<DiffPreview> {
+    const original = await this.read(rel);
+    const display = toPosix(rel);
+    return {
+      editId: randomUUID(),
+      filePath: display,
+      original,
+      proposed: '',
+      unifiedDiff: createTwoFilesPatch(display, '/dev/null', original, '', 'current', 'deleted', { context: 2 }),
+      created: false,
+      secret: false,
+      unchanged: false,
+      kind: 'delete',
+    };
+  }
+
+  async applyRemove(preview: DiffPreview, confirmed: boolean): Promise<void> {
+    if (confirmed !== true) throw new Error('Apply requires confirmation');
+    if (preview.kind !== 'delete') throw new Error('Not a delete preview');
+    const abs = await this.resolveInside(preview.filePath);
+    const current = await fs.readFile(abs, 'utf8');
+    if (current !== preview.original) throw new Error(`File changed since the diff preview: ${preview.filePath}`);
+    const relFromRoot = await this.canonicalRel(abs);
+    const access = await this.classify(relFromRoot, false);
+    if (access === 'blocked') throw new Error(`Refusing to delete ${preview.filePath}`);
+    await fs.unlink(abs);
+    this.rememberUndo(preview.editId, {
+      filePath: toPosix(relFromRoot),
+      previous: preview.original,
+      written: '',
+      secret: access === 'secret',
+      kind: 'delete',
+    });
+  }
+
+  /** Diff of a rename. Does not move the file. */
+  async previewRename(from: string, to: string): Promise<DiffPreview> {
+    const original = await this.read(from);
+    const source = toPosix(from);
+    const dest = toPosix(to);
+    if (source === dest) throw new Error('Rename source and destination are the same');
+    const destAbs = await this.resolveInside(to);
+    const destRel = await this.canonicalRel(destAbs);
+    const access = await this.classify(destRel, false);
+    if (access === 'blocked') throw new Error(`Refusing to rename into ${toPosix(destRel)}`);
+    if (access === 'secret') throw new SecretPathError(toPosix(destRel));
+    try {
+      await fs.stat(destAbs);
+      throw new Error(`Rename destination already exists: ${dest}`);
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Rename destination')) throw err;
+    }
+    const header = `rename ${source} -> ${dest}\n`;
+    return {
+      editId: randomUUID(),
+      filePath: dest,
+      renameFrom: source,
+      original,
+      proposed: original,
+      unifiedDiff: header + createTwoFilesPatch(source, dest, original, original, 'current', 'renamed', { context: 1 }),
+      created: false,
+      secret: false,
+      unchanged: false,
+      kind: 'rename',
+    };
+  }
+
+  async applyRename(preview: DiffPreview, confirmed: boolean): Promise<void> {
+    if (confirmed !== true) throw new Error('Apply requires confirmation');
+    if (preview.kind !== 'rename' || !preview.renameFrom) throw new Error('Not a rename preview');
+    const fromAbs = await this.resolveInside(preview.renameFrom);
+    const toAbs = await this.resolveInside(preview.filePath);
+    const current = await fs.readFile(fromAbs, 'utf8');
+    if (current !== preview.original) throw new Error(`File changed since the diff preview: ${preview.renameFrom}`);
+    const destRel = await this.canonicalRel(toAbs);
+    const access = await this.classify(destRel, false);
+    const secret = access === 'secret';
+    if (access === 'blocked') throw new Error(`Refusing to rename into ${toPosix(destRel)}`);
+    if (secret) throw new SecretPathError(toPosix(destRel));
+    try {
+      await fs.stat(toAbs);
+      throw new Error(`Rename destination already exists: ${preview.filePath}`);
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Rename destination')) throw err;
+    }
+    await fs.mkdir(path.dirname(toAbs), { recursive: true });
+    await fs.rename(fromAbs, toAbs);
+    this.rememberUndo(preview.editId, {
+      filePath: toPosix(destRel),
+      previous: preview.original,
+      written: preview.original,
+      secret,
+      kind: 'rename',
+      movedFrom: preview.renameFrom,
+    });
+  }
+
   /** Restore the bytes from a confirmed apply. One shot. Owner-initiated only. */
   async undoEdit(editId: string): Promise<UndoResult> {
     if (typeof editId !== 'string' || !editId) throw new Error('Unknown edit');
@@ -277,6 +391,21 @@ export class FileWorkspace {
     if (access === 'secret' && !rec.secret) throw new SecretPathError(display);
 
     const current = await readExistingFile(abs, display);
+    if (rec.kind === 'delete') {
+      if (current.exists) throw new Error(`File changed since the edit was applied: ${display}`);
+      await fs.writeFile(abs, rec.previous ?? '', 'utf8');
+      this.undo.delete(editId);
+      return { filePath: display, action: 'restored' };
+    }
+    if (rec.kind === 'rename' && rec.movedFrom) {
+      if (!current.exists || current.text !== rec.written) {
+        throw new Error(`File changed since the edit was applied: ${display}`);
+      }
+      const fromAbs = await this.resolveInside(rec.movedFrom);
+      await fs.rename(abs, fromAbs);
+      this.undo.delete(editId);
+      return { filePath: rec.movedFrom, action: 'restored' };
+    }
     if (!current.exists || current.text !== rec.written) {
       throw new Error(`File changed since the edit was applied: ${display}`);
     }

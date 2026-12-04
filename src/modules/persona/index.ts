@@ -4,7 +4,7 @@
 
 import type { JewbotModule } from '../plugin/types';
 
-export { personaMode, personaSettingsPath, personaSuffix } from './settings';
+export { agentFlowVoice, personaMode, personaSettingsPath, personaSuffix } from './settings';
 
 export const jewbotModule: JewbotModule = {
   id: 'persona',
