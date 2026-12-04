@@ -113,6 +113,9 @@ contextBridge.exposeInMainWorld('jewbot', {
   startAgent: (payload: { requestId: string; goal: string }) => ipcRenderer.send('jewbot:agentStart', payload),
   startChat: (payload: { requestId: string; messages: Array<{ role: 'user' | 'assistant'; content: string }> }) =>
     ipcRenderer.send('jewbot:chatStart', payload),
+  sessionLoad: () => ipcRenderer.invoke('jewbot:sessionLoad'),
+  sessionSave: (payload: unknown) => ipcRenderer.invoke('jewbot:sessionSave', payload),
+  sessionResolve: (payload: { accepted: boolean }) => ipcRenderer.invoke('jewbot:sessionResolve', payload),
   cancelStream: (requestId: string) => ipcRenderer.send('jewbot:streamCancel', requestId),
   onStreamEvent: (cb: (ev: StreamEvent) => void) => {
     const listener = (_event: IpcRendererEvent, data: StreamEvent) => cb(data);

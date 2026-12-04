@@ -34,6 +34,7 @@ logs/
 npm-debug.log*
 .state/
 .jewbot/
+e2e-artifacts/
 /receipts/
 work/
 

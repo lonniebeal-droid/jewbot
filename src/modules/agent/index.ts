@@ -29,9 +29,10 @@ import {
 import { formatSshObservation, HostKeyPrompt, SecretPrompt, SshExecResult, SshManager } from '../ssh';
 import { ContextIndexer, formatFindResult, formatSearchResult } from '../context';
 import { systemWithRules } from '../rules';
-import { personaSuffix } from '../persona';
+import { agentFlowVoice, personaSuffix } from '../persona';
+import { readRemoteFile, workspaceFromClient } from '../remote/live';
 import { callConfiguredTool } from '../mcp';
-import { checkShellCommand, issueConfirmation } from '../safety';
+import { checkShellCommand, issueConfirmation, mutationPreview } from '../safety';
 
 export type AgentStatus = 'idle' | 'planning' | 'acting' | 'observing' | 'done' | 'blocked';
 
@@ -79,6 +80,10 @@ export interface EditConfirmRequest {
   created: boolean;
   secret: boolean;
   tool: string;
+  original?: string;
+  proposed?: string;
+  kind?: 'delete' | 'rename';
+  renameFrom?: string;
 }
 
 export interface SecretConfirmRequest {
@@ -98,6 +103,11 @@ export interface AgentDeps {
   ssh: SshManager;
   context: ContextIndexer;
   llm?: OllamaConfig;
+  /**
+   * `based-default` is the desktop agent voice: blunt unless settings say
+   * `persona: "off"` or some other value. Tests leave this unset.
+   */
+  voice?: 'opt-in' | 'based-default';
   maxSteps?: number;
   /** Extra model turns when a tool call is not valid JSON. Defaults to 2. */
   toolRetries?: number;
@@ -160,6 +170,10 @@ Live tools (paths stay inside the project root; the shell cwd is the project roo
 - write_file {"tool":"write_file","args":{"path":"relative/file.txt","content":"full new file text"}}
 - apply_edit {"tool":"apply_edit","args":{"path":"relative/file.txt","search":"exact unique text","replace":"new text"}}
 - propose_edit accepts either content or search/replace (same gate as write_file)
+- delete_file {"tool":"delete_file","args":{"path":"relative/file.txt"}}
+- rename_file {"tool":"rename_file","args":{"from":"relative/old.txt","to":"relative/new.txt"}}
+- remote_read {"tool":"remote_read","args":{"host":"pi","root":"/home/pi/proj","path":"note.txt"}}
+- remote_write {"tool":"remote_write","args":{"host":"pi","root":"/home/pi/proj","path":"note.txt","content":"full new file text"}}
 - run_terminal {"tool":"run_terminal","args":{"command":"echo hello"}}
 - ssh_list_hosts {"tool":"ssh_list_hosts","args":{}}
 - ssh_connect {"tool":"ssh_connect","args":{"host":"pi"}}
@@ -179,20 +193,25 @@ Live tools (paths stay inside the project root; the shell cwd is the project roo
 
 The user message starts with a compact project tree and, when the goal names a file or symbol, a few excerpts. That is not the whole repo. Secret files are not in the index. Use find_files and search_context before guessing paths.
 Put the JSON object on its own line. One tool per turn.
-write_file, propose_edit, and apply_edit show a unified diff and do not change the file until the owner presses Accept. If OBSERVE says REJECTED or UNCHANGED, nothing was written — do not claim it was. You cannot approve your own edit.
+write_file, propose_edit, apply_edit, delete_file, and rename_file show a unified diff and do not change the file until the owner presses Accept. If OBSERVE says REJECTED or UNCHANGED, nothing was written — do not claim it was. You cannot approve your own edit.
+remote_read and remote_write use an already connected allowlisted host. remote_write shows a diff and waits for Accept. Dialing uses the host tailscale_ip when one is saved.
 Secret paths (.env, private keys) are refused until the owner confirms. Do not expect their existing contents in OBSERVE.
 run_terminal streams stdout and stderr back as OBSERVE. You cannot approve your own command.
 ssh_list_hosts shows configured hosts only. ssh_connect opens one of those hosts. The first connection asks the owner to confirm the host key fingerprint. ssh_exec streams remote stdout and stderr and uses the same destructive-command gate as the local terminal. You cannot approve your own remote command, and you cannot connect to a host that is not configured.
 fleet_list reads ~/.jewbot/fleet.json when that file exists, otherwise localhost plus every host in ~/.jewbot/hosts.json. fleet_health pings local Ollama /api/tags and runs curl -s http://127.0.0.1:11434/api/tags on each allowlisted SSH host. It ignores command, approved, and executionId. Destructive remote commands still need the owner gate, and fleet_health does not send them.
 portfolio_list_gates and portfolio_next_free read .jewbot/portfolio-gates.json in the open project, or the bundled checklist when that file is missing. portfolio_next_free returns the next open gate that is not blocked by an owner or a human. portfolio_mark_gate sets one status (open, blocked, or done) in that file only. It ignores command, approved, executionId, deploy, and root. It does not deploy and it does not pause for a human gate.
 music_list_releases, music_next_free, and music_mark use .jewbot/music-release.json in the open project. They do not upload, log in, or pay. An upload, login, or payment request marks the release blocked. draft:true may ask local Ollama for notes. A host argument is ignored. Notes text does not mark a release done.
-Destructive commands (rm -rf, git push --force, mkfs, dd of=, chmod -R 777 /, and similar) do not run until the owner confirms in the UI. If OBSERVE says BLOCKED, the command did not run — do not claim it did.
+Destructive commands (rm, mv, rename, rm -rf, git push --force, mkfs, dd of=, chmod -R 777 /, and similar) do not run until the owner confirms in the UI. A dry-run line is shown first. If OBSERVE says BLOCKED, the command did not run — do not claim it did.
 ask_owner pauses for a human. Do not claim a tool ran unless you emitted its JSON.
 mcp_call runs a tool on a local stdio server from ~/.jewbot/mcp.json. If that server's allow toggle is off, the process does not start and OBSERVE says BLOCKED.`;
 
 export class AgentLoop {
   status: AgentStatus = 'idle';
   constructor(private deps: AgentDeps) {}
+
+  private voiceText(): string {
+    return this.deps.voice === 'based-default' ? agentFlowVoice() : personaSuffix();
+  }
 
   async run(goal: string, signal?: AbortSignal): Promise<AgentRunResult> {
     let result: AgentRunResult | undefined;
@@ -252,7 +271,7 @@ export class AgentLoop {
     }
 
     const messages: ChatMessage[] = [
-      { role: 'system', content: `${systemWithRules(SYSTEM, this.deps.files.projectRoot)}${personaSuffix()}` },
+      { role: 'system', content: `${systemWithRules(SYSTEM, this.deps.files.projectRoot)}${this.voiceText()}` },
       {
         role: 'user',
         content: `${turnContext}\n\nGoal:\n${goal}`,
@@ -378,6 +397,14 @@ export class AgentLoop {
         case 'write_file':
         case 'apply_edit':
           return await this.observeEdit(tool, signal);
+        case 'delete_file':
+          return await this.observeDelete(tool, signal);
+        case 'rename_file':
+          return await this.observeRename(tool, signal);
+        case 'remote_read':
+          return await this.observeRemoteRead(tool);
+        case 'remote_write':
+          return await this.observeRemoteWrite(tool, signal);
         case 'run_terminal':
           return 'ERROR: run_terminal did not pass the safety gate, so it was not executed.';
         case 'ssh_list_hosts':
@@ -424,7 +451,7 @@ export class AgentLoop {
         case 'ask_owner':
           return String(tool.args.question ?? 'Owner input required');
         default:
-          return `Unknown tool: ${tool.name}. Live tools: get_project_summary, find_files, search_context, list_dir, read_file, write_file, apply_edit, propose_edit, run_terminal, ssh_list_hosts, ssh_connect, ssh_exec, ssh_disconnect, fleet_list, fleet_health, portfolio_list_gates, portfolio_next_free, portfolio_mark_gate, music_list_releases, music_next_free, music_mark.`;
+          return `Unknown tool: ${tool.name}. Live tools: get_project_summary, find_files, search_context, list_dir, read_file, write_file, apply_edit, propose_edit, delete_file, rename_file, remote_read, remote_write, run_terminal, ssh_list_hosts, ssh_connect, ssh_exec, ssh_disconnect, fleet_list, fleet_health, portfolio_list_gates, portfolio_next_free, portfolio_mark_gate, music_list_releases, music_next_free, music_mark.`;
       }
     } catch (err) {
       return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
@@ -500,6 +527,10 @@ export class AgentLoop {
             created: preview.created,
             secret: preview.secret,
             tool: tool.name,
+            original: preview.original,
+            proposed: preview.proposed,
+            kind: preview.kind,
+            renameFrom: preview.renameFrom,
           })
         : false;
     } catch (err) {
@@ -523,6 +554,95 @@ export class AgentLoop {
     return `APPLIED:\n${preview.unifiedDiff}`;
   }
 
+  private async askEdit(preview: DiffPreview, tool: string, signal?: AbortSignal): Promise<boolean> {
+    if (!this.deps.confirmEdit) return false;
+    return this.deps.confirmEdit({
+      editId: preview.editId,
+      path: preview.filePath,
+      unifiedDiff: preview.unifiedDiff,
+      created: preview.created,
+      secret: preview.secret,
+      tool,
+      original: preview.original,
+      proposed: preview.proposed,
+      kind: preview.kind,
+      renameFrom: preview.renameFrom,
+    }).then((accepted) => accepted === true && signal?.aborted !== true);
+  }
+
+  private async observeDelete(tool: AgentToolCall, signal?: AbortSignal): Promise<string> {
+    const rel = String(tool.args.path ?? '').trim();
+    if (!rel) return 'ERROR: delete_file requires a path';
+    let preview: DiffPreview;
+    try {
+      preview = await this.deps.files.previewRemove(rel);
+    } catch (err) {
+      return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    const accepted = await this.askEdit(preview, 'delete_file', signal);
+    if (!accepted) return `REJECTED: delete of ${preview.filePath} was not applied. Nothing was removed.\n${preview.unifiedDiff}`;
+    try {
+      await this.deps.files.applyRemove(preview, true);
+    } catch (err) {
+      return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    return `APPLIED delete:\n${preview.unifiedDiff}`;
+  }
+
+  private async observeRename(tool: AgentToolCall, signal?: AbortSignal): Promise<string> {
+    const from = String(tool.args.from ?? tool.args.path ?? '').trim();
+    const to = String(tool.args.to ?? '').trim();
+    if (!from || !to) return 'ERROR: rename_file requires from and to';
+    let preview: DiffPreview;
+    try {
+      preview = await this.deps.files.previewRename(from, to);
+    } catch (err) {
+      return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    const accepted = await this.askEdit(preview, 'rename_file', signal);
+    if (!accepted) return `REJECTED: rename of ${preview.renameFrom} was not applied. Nothing was moved.\n${preview.unifiedDiff}`;
+    try {
+      await this.deps.files.applyRename(preview, true);
+    } catch (err) {
+      return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    return `APPLIED rename ${preview.renameFrom} -> ${preview.filePath}`;
+  }
+
+  private async observeRemoteRead(tool: AgentToolCall): Promise<string> {
+    const host = String(tool.args.host ?? '').trim();
+    const root = String(tool.args.root ?? '').trim();
+    const rel = String(tool.args.path ?? '').trim();
+    if (!host || !root || !rel) return 'ERROR: remote_read requires host, root, and path';
+    const client = this.deps.ssh.clientFor(host);
+    if (!client) return `ERROR: Not connected to "${host}". Call ssh_connect first.`;
+    try {
+      return await readRemoteFile(client, host, root, rel);
+    } catch (err) {
+      return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  private async observeRemoteWrite(tool: AgentToolCall, signal?: AbortSignal): Promise<string> {
+    const host = String(tool.args.host ?? '').trim();
+    const root = String(tool.args.root ?? '').trim();
+    const rel = String(tool.args.path ?? '').trim();
+    const content = String(tool.args.content ?? '');
+    if (!host || !root || !rel) return 'ERROR: remote_write requires host, root, and path';
+    const client = this.deps.ssh.clientFor(host);
+    if (!client) return `ERROR: Not connected to "${host}". Call ssh_connect first.`;
+    try {
+      const workspace = await workspaceFromClient(host, root, client);
+      const preview = await workspace.proposeEdit(rel, content);
+      const accepted = await this.askEdit(preview, 'remote_write', signal);
+      if (!accepted) return `REJECTED: remote edit of ${rel} was not applied. Nothing was written.\n${preview.unifiedDiff}`;
+      await workspace.applyEdit(preview, true);
+      return `APPLIED remote:\n${preview.unifiedDiff}`;
+    } catch (err) {
+      return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
   /**
    * Runs `run_terminal` only after the safety gate. Yields stdout/stderr chunks
    * as they arrive, then returns the observation text for the model.
@@ -534,23 +654,27 @@ export class AgentLoop {
   ): AsyncGenerator<AgentStreamEvent, string, unknown> {
     const command = String(tool.args.command ?? '');
     const decision = checkShellCommand(command);
+    const preview = mutationPreview(command);
     if (!decision.ok && !decision.needsConfirmation) {
       return `ERROR: ${decision.reason}`;
     }
 
     let executionId: string | undefined;
-    if (!decision.ok) {
+    if (!decision.ok || preview) {
+      const gateReason = decision.ok ? '' : decision.reason;
+      const reason = [gateReason, preview || ''].filter(Boolean).join('\n');
       const approved = this.deps.confirmDestructive
         ? await this.deps.confirmDestructive({
             command,
-            reason: decision.reason,
-            category: decision.category,
+            reason,
+            category: decision.ok ? 'destructive_write' : decision.category,
           })
         : false;
       if (!approved || signal?.aborted) {
-        return `BLOCKED: command was not executed. ${decision.reason} The owner did not confirm. Do not retry unless the owner asks.`;
+        const why = preview || gateReason;
+        return `BLOCKED: command was not executed. ${why} The owner did not confirm. Do not retry unless the owner asks.`;
       }
-      executionId = issueConfirmation(command).executionId;
+      if (!decision.ok) executionId = issueConfirmation(command).executionId;
     }
 
     if (signal?.aborted) return 'BLOCKED: cancelled before execution.';

@@ -23,6 +23,7 @@ import {
   loadHostsFile,
   parseHostEntry,
   readKnownHosts,
+  sshDialHost,
   SshHostConfig,
   SshHostPublic,
   toPublicHost,
@@ -546,7 +547,7 @@ export class SshManager extends EventEmitter {
     rememberFingerprint: (fingerprint: string) => void,
   ): SshConnectConfig {
     const config: SshConnectConfig = {
-      host: cfg.host,
+      host: sshDialHost(cfg),
       port: cfg.port,
       username: cfg.username,
       readyTimeout: READY_TIMEOUT_MS,

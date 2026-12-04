@@ -60,7 +60,18 @@ function scrollDown() {
   transcript.scrollTop = transcript.scrollHeight;
 }
 
-function addMessage(role, text) {
+const transcriptLog = [];
+
+function persistTranscript() {
+  if (!window.jewbot || !window.jewbot.sessionSave) return;
+  window.jewbot.sessionSave({ messages: transcriptLog.slice(-40) }).catch(() => {});
+}
+
+function addMessage(role, text, opts) {
+  if (!opts?.ephemeral && (role === 'user' || role === 'assistant')) {
+    transcriptLog.push({ role, content: String(text || ''), at: new Date().toISOString() });
+    if (!opts?.silent) persistTranscript();
+  }
   const wrap = document.createElement('div');
   wrap.className = 'msg ' + role;
   const who = document.createElement('div');
@@ -1132,6 +1143,18 @@ if (window.jewbot && window.jewbot.onStreamEvent) {
       closeAbout();
     }
   });
+  if (window.jewbot.sessionLoad) {
+    window.jewbot.sessionLoad().then((saved) => {
+      const messages = saved && Array.isArray(saved.messages) ? saved.messages : [];
+      for (const message of messages) {
+        if (!message || (message.role !== 'user' && message.role !== 'assistant')) continue;
+        addMessage(message.role, message.content || '', { silent: true });
+      }
+      if (saved && saved.pending && saved.pending.unifiedDiff) {
+        addMessage('assistant', `Pending approval still open:\n${saved.pending.unifiedDiff}`, { ephemeral: true });
+      }
+    }).catch(() => {});
+  }
   refresh();
 } else {
   document.getElementById('status').textContent = 'Open this UI from the Electron app (npm start).';
