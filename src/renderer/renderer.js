@@ -60,7 +60,18 @@ function scrollDown() {
   transcript.scrollTop = transcript.scrollHeight;
 }
 
-function addMessage(role, text) {
+const transcriptLog = [];
+
+function persistTranscript() {
+  if (!window.jewbot || !window.jewbot.sessionSave) return;
+  window.jewbot.sessionSave({ messages: transcriptLog.slice(-40) }).catch(() => {});
+}
+
+function addMessage(role, text, opts) {
+  if (!opts?.ephemeral && (role === 'user' || role === 'assistant')) {
+    transcriptLog.push({ role, content: String(text || ''), at: new Date().toISOString() });
+    if (!opts?.silent) persistTranscript();
+  }
   const wrap = document.createElement('div');
   wrap.className = 'msg ' + role;
   const who = document.createElement('div');
@@ -107,6 +118,15 @@ function appendToken(text) {
 }
 
 function closeAssistant() {
+  if (assistantBody && (assistantText || assistantBody.textContent)) {
+    for (let i = transcriptLog.length - 1; i >= 0; i -= 1) {
+      if (transcriptLog[i].role === 'assistant' && transcriptLog[i].content === '') {
+        transcriptLog[i].content = assistantText || assistantBody.textContent || '';
+        persistTranscript();
+        break;
+      }
+    }
+  }
   assistantBody = null;
 }
 
@@ -1132,6 +1152,59 @@ if (window.jewbot && window.jewbot.onStreamEvent) {
       closeAbout();
     }
   });
+  if (window.jewbot.sessionLoad) {
+    window.jewbot.sessionLoad().then((saved) => {
+      const messages = saved && Array.isArray(saved.messages) ? saved.messages : [];
+      for (const message of messages) {
+        if (!message || (message.role !== 'user' && message.role !== 'assistant')) continue;
+        addMessage(message.role, message.content || '', { silent: true });
+      }
+      if (saved && saved.pending && saved.pending.unifiedDiff) {
+        const wrap = document.createElement('div');
+        wrap.className = 'tool diff-card';
+        const title = document.createElement('div');
+        title.className = 'tool-name';
+        title.textContent = 'Restored ' + (saved.pending.kind || 'edit');
+        const pathEl = document.createElement('div');
+        pathEl.className = 'diff-path';
+        pathEl.textContent = saved.pending.path || '';
+        const pre = document.createElement('pre');
+        pre.className = 'diff-body';
+        renderDiff(pre, saved.pending.unifiedDiff);
+        const actions = document.createElement('div');
+        actions.className = 'diff-actions';
+        const reject = document.createElement('button');
+        reject.type = 'button';
+        reject.className = 'secondary diff-reject';
+        reject.textContent = 'Reject';
+        const accept = document.createElement('button');
+        accept.type = 'button';
+        accept.className = 'diff-accept';
+        accept.textContent = 'Accept';
+        const status = document.createElement('div');
+        status.className = 'diff-status';
+        status.textContent = 'Waiting for Accept or Reject';
+        actions.appendChild(reject);
+        actions.appendChild(accept);
+        wrap.appendChild(title);
+        wrap.appendChild(pathEl);
+        wrap.appendChild(pre);
+        wrap.appendChild(actions);
+        wrap.appendChild(status);
+        transcript.appendChild(wrap);
+        const decide = async (accepted) => {
+          accept.disabled = true;
+          reject.disabled = true;
+          const res = await window.jewbot.sessionResolve({ accepted });
+          const applied = !!(res && res.applied);
+          status.textContent = applied ? 'Applied' : res && res.ok ? 'Rejected' : 'Not applied';
+          status.className = 'diff-status ' + (applied ? 'ok' : 'bad');
+        };
+        accept.onclick = () => { void decide(true); };
+        reject.onclick = () => { void decide(false); };
+      }
+    }).catch(() => {});
+  }
   refresh();
 } else {
   document.getElementById('status').textContent = 'Open this UI from the Electron app (npm start).';

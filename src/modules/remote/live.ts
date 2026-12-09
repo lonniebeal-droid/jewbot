@@ -8,6 +8,11 @@ import { RemoteWorkspace, type SftpLike } from './workspace';
 
 const S_IFDIR = 0o040000;
 
+export async function readRemoteFile(client: SshClientLike, host: string, root: string, rel: string): Promise<string> {
+  const workspace = await workspaceFromClient(host, root, client);
+  return workspace.read(rel);
+}
+
 export async function workspaceFromClient(host: string, root: string, client: SshClientLike): Promise<RemoteWorkspace> {
   if (typeof client.sftp !== 'function') throw new Error('This SSH session does not provide SFTP.');
   const raw = await new Promise<SftpRaw>((resolve, reject) => {

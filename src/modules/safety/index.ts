@@ -57,6 +57,14 @@ export const defaultSafetyConfig = (projectRoot: string): SafetyConfig => ({
   requireShellApproval: true,
 });
 
+/** A shell line that would remove or rename files. The caller shows this before running it. */
+export function mutationPreview(command: string): string | null {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.length > 4000) return null;
+  if (!/^(?:sudo\s+)?(?:\S*\/)?(rm|unlink|mv|rename)\b/.test(trimmed)) return null;
+  return `Dry run only. Nothing has run.\n${trimmed}`;
+}
+
 export function assertLocalSpendOnly(allowPaidApis: boolean): SafetyDecision {
   if (allowPaidApis) return { ok: true };
   return {

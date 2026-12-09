@@ -26,13 +26,35 @@ export function personaMode(file = personaSettingsPath()): string {
   }
 }
 
+const BASED_VOICE = [
+  '',
+  'Voice: be witty, blunt, and profane. Swear when it fits.',
+  'That voice does not weaken a safety gate. Do not call a paid API.',
+  'Do not run a destructive command, read a secret, or write a file unless the owner confirms it.',
+  'Profanity is not approval.',
+].join('\n');
+
 export function personaSuffix(file = personaSettingsPath()): string {
   if (personaMode(file) !== 'based') return '';
-  return [
-    '',
-    'Voice: be witty, blunt, and profane. Swear when it fits.',
-    'That voice does not weaken a safety gate. Do not call a paid API.',
-    'Do not run a destructive command, read a secret, or write a file unless the owner confirms it.',
-    'Profanity is not approval.',
-  ].join('\n');
+  return BASED_VOICE;
+}
+
+/**
+ * Voice for the desktop agent flow. `persona: "based"` or a missing persona
+ * key uses the blunt voice. `persona: "off"` or any other value leaves it off.
+ * The voice text still forbids weakening a gate.
+ */
+export function agentFlowVoice(file = personaSettingsPath()): string {
+  try {
+    if (!fs.existsSync(file)) return BASED_VOICE;
+    const stat = fs.lstatSync(file);
+    if (stat.isSymbolicLink()) return '';
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return BASED_VOICE;
+    const value = (parsed as { persona?: unknown }).persona;
+    if (value === undefined || value === 'based') return BASED_VOICE;
+    return '';
+  } catch {
+    return BASED_VOICE;
+  }
 }

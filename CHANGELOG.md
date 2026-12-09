@@ -4,6 +4,13 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 
 ## 0.6.0 (unreleased)
 
+### Desktop agent flow
+
+- SSH sessions for a saved device dial `tailscale_ip` when that field is set. `remote_read` and `remote_write` use the open SFTP session, and a remote write still waits for Accept.
+- `delete_file`, `rename_file`, and shell `rm` / `mv` / `rename` show a dry-run diff or command preview and do nothing until the owner accepts.
+- Chat lines, the last goal, and a pending approval are stored in `.jewbot/session.json` and loaded again after a restart.
+- The desktop agent uses the blunt `based` voice unless `~/.jewbot/settings.json` sets `persona` to `off` or another value. The voice text still forbids weakening a gate.
+
 ### Action inbox
 
 - Polls a ju-command-center inbox (`inbox/*.json`), claims with an atomic rename to `work/<id>.claimed.json`, and writes `receipts/<id>.json`.

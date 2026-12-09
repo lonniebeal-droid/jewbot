@@ -54,6 +54,17 @@ jobs:
           JEWBOT_EMBED_MODEL: nomic-embed-text
           OLLAMA_HOST: http://127.0.0.1:11434
         run: npx --yes tsx scripts/e2e-ollama.ts
+      - name: Approval demo
+        env:
+          JEWBOT_MODEL: qwen2.5-coder:3b
+          OLLAMA_HOST: http://127.0.0.1:11434
+          JEWBOT_ARTIFACTS: e2e-artifacts
+        run: npx --yes tsx scripts/e2e-approve.ts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: approve-demo
+          path: e2e-artifacts/
 
   editor:
     name: Electron window under Xvfb
@@ -73,6 +84,13 @@ jobs:
       - name: Build and open the editor
         env:
           JEWBOT_LAUNCH_SMOKE: "1"
+          JEWBOT_SCREENSHOT: ${{ github.workspace }}/e2e-artifacts/ui.png
         run: |
+          mkdir -p e2e-artifacts
           npm run build
           xvfb-run -a npx electron . --no-sandbox --disable-gpu
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-screenshot
+          path: e2e-artifacts/ui.png

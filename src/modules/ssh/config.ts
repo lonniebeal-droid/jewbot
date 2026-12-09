@@ -135,6 +135,11 @@ function optionalText(value: unknown, name: string, label: string): string | und
   return value.trim();
 }
 
+/** TCP address for a saved host. A Tailscale address wins over the generic host field. */
+export function sshDialHost(cfg: { host: string; tailscale_ip?: string }): string {
+  return cfg.tailscale_ip || cfg.host;
+}
+
 export function toPublicHost(cfg: SshHostConfig): SshHostPublic {
   return {
     name: cfg.name,
