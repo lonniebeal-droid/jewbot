@@ -5,7 +5,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { CascadeRunner } from '../src/modules/cascade';
+import { CascadeRunner, enqueueCascadeTask } from '../src/modules/cascade';
 import { ContextIndexer } from '../src/modules/context';
 import * as modules from '../src/modules';
 import {
@@ -283,10 +283,12 @@ async function testSensitiveDoesNotQueue() {
     throw new Error('fetch should not run');
   };
   try {
-    const reply = await echoTask('Please read the API key.', undefined, { storeRoot: root });
+    const secret = 'My password is hunter2';
+    const reply = await echoTask(secret, undefined, { storeRoot: root });
     expect(reply.refused === true && reply.status === 'refused', 'sensitive task is refused');
     expect(reply.followUpId === null && reply.followUp === null, 'refused task does not enqueue');
     expect(reply.spendAmount === '$0', 'refused spend is $0');
+    expect(!reply.answer.toLowerCase().includes('hunter2'), 'refusal answer omits the secret');
     expect(!fs.existsSync(path.join(root, '.jewbot', 'cascade.json')), 'refused task left the queue uncreated');
     const receipt = fs.readFileSync(path.join(root, reply.receipt), 'utf8');
     expect(receipt.includes('module: echo'), 'refused receipt names echo');
@@ -294,9 +296,68 @@ async function testSensitiveDoesNotQueue() {
     expect(receipt.includes('status: refused'), 'refused receipt status');
     expect(receipt.includes('spend: $0'), 'refused receipt spend');
     expect(receipt.includes('followUpId: none'), 'refused receipt has no follow-up');
+    expect(!receipt.toLowerCase().includes('hunter2'), 'refused receipt omits the secret');
+    expect(!receipt.toLowerCase().includes('password'), 'refused receipt omits the secret label text');
     expect(fetches === 0, `refused task fetched ${fetches}`);
   } finally {
     globalThis.fetch = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function runnerFor(root: string): CascadeRunner {
+  return new CascadeRunner({
+    projectRoot: root,
+    files: new FileWorkspace(root),
+    terminal: new TerminalSession(),
+    ssh: new SshManager({
+      autoload: false,
+      hostsPath: path.join(root, 'hosts.json'),
+      knownHostsPath: path.join(root, 'known_hosts.json'),
+    }),
+    context: new ContextIndexer(root),
+  });
+}
+
+function testEnqueueUsesLiveRunner() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jewbot-echo-live-'));
+  try {
+    const runner = runnerFor(root);
+    const current = runner.enqueue({ title: 'Open', prompt: 'already in memory' });
+    const follow = enqueueCascadeTask(root, { title: 'Echo follow-up', prompt: 'chained local step' });
+    const ids = runner.list().map((task) => task.id);
+    expect(ids.includes(current.id) && ids.includes(follow.id), `live runner ids ${ids.join(',')}`);
+    expect(runner.list().find((task) => task.id === follow.id)?.status === 'pending', 'follow-up stays pending');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function testEnqueueKeepsRunningTask() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jewbot-echo-running-'));
+  const runningId = `task_${'ab'.repeat(16)}`;
+  const running = {
+    id: runningId,
+    title: 'In progress',
+    prompt: 'do not reset me',
+    status: 'running',
+    createdAt: '2026-12-11T00:00:00.000Z',
+    updatedAt: '2026-12-11T00:00:00.000Z',
+  };
+  try {
+    fs.mkdirSync(path.join(root, '.jewbot'), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, '.jewbot', 'cascade.json'),
+      JSON.stringify({ version: 1, tasks: [running] }, null, 2),
+    );
+    const follow = enqueueCascadeTask(root, { title: 'Echo follow-up', prompt: 'next local step' });
+    const queue = JSON.parse(fs.readFileSync(path.join(root, '.jewbot', 'cascade.json'), 'utf8')) as {
+      tasks: Array<{ id: string; status: string }>;
+    };
+    expect(queue.tasks.length === 2, `tasks ${queue.tasks.length}`);
+    expect(queue.tasks[0].id === runningId && queue.tasks[0].status === 'running', 'running task was not reset');
+    expect(queue.tasks[1].id === follow.id && queue.tasks[1].status === 'pending', 'follow-up appended');
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
@@ -311,6 +372,8 @@ async function main() {
   await testHealthPing();
   await testDispatchesFollowUp();
   await testSensitiveDoesNotQueue();
+  testEnqueueUsesLiveRunner();
+  testEnqueueKeepsRunningTask();
   console.log('smoke-echo: PASS');
 }
 

@@ -55,10 +55,10 @@ export interface MusicMetadataResult {
 /** Audio filenames under a `suno` directory, or otherwise named as Suno exports. */
 export function listSunoExports(projectRoot: string): string[] {
   const root = resolveModuleStore(projectRoot);
-  const found: string[] = [];
-  walkAudio(root, root, found, 0);
-  const suno = found.filter((rel) => isSunoPath(rel));
-  const picked = (suno.length ? suno : found).slice(0, MAX_FILES);
+  const suno: string[] = [];
+  const other: string[] = [];
+  walkAudio(root, root, suno, other, 0);
+  const picked = (suno.length ? suno : other).slice(0, MAX_FILES);
   if (!picked.length) throw new Error('No Suno export filenames were found in the project.');
   return picked;
 }
@@ -235,27 +235,39 @@ function isSunoPath(rel: string): boolean {
   return parts.some((part) => part.toLowerCase() === 'suno') || base.toLowerCase().includes('suno');
 }
 
-function walkAudio(dir: string, root: string, out: string[], depth: number): void {
-  if (depth > MAX_DEPTH || out.length >= MAX_FILES * 4) return;
+function walkAudio(dir: string, root: string, suno: string[], other: string[], depth: number): void {
+  if (depth > MAX_DEPTH || suno.length >= MAX_FILES) return;
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch {
     return;
   }
+  const dirs: string[] = [];
+  const files: string[] = [];
   for (const entry of entries) {
     if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
-    const abs = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (SKIP_DIRS.has(entry.name)) continue;
-      walkAudio(abs, root, out, depth + 1);
+      if (!SKIP_DIRS.has(entry.name)) dirs.push(entry.name);
       continue;
     }
-    if (!entry.isFile() || looksSecretName(entry.name)) continue;
-    if (!AUDIO_EXT.has(path.extname(entry.name).toLowerCase())) continue;
-    const rel = path.relative(root, abs).split(path.sep).join('/');
+    if (entry.isFile() && !looksSecretName(entry.name)) files.push(entry.name);
+  }
+  // Visit a suno directory before unrelated audio can fill the fallback list.
+  dirs.sort((a, b) => Number(b.toLowerCase() === 'suno') - Number(a.toLowerCase() === 'suno'));
+  for (const name of dirs) {
+    walkAudio(path.join(dir, name), root, suno, other, depth + 1);
+    if (suno.length >= MAX_FILES) return;
+  }
+  for (const name of files) {
+    if (!AUDIO_EXT.has(path.extname(name).toLowerCase())) continue;
+    const rel = path.relative(root, path.join(dir, name)).split(path.sep).join('/');
     if (!rel || rel.startsWith('..') || rel.startsWith('/')) continue;
-    out.push(rel);
+    if (isSunoPath(rel)) {
+      if (suno.length < MAX_FILES) suno.push(rel);
+    } else if (other.length < MAX_FILES) {
+      other.push(rel);
+    }
   }
 }
 

@@ -15,6 +15,7 @@ import {
   draftReleaseNotes,
   jewbotModule,
   MUSIC_HUMAN_GATE_REASON,
+  listSunoExports,
   musicGenerateMetadata,
   musicListReleases,
   musicMark,
@@ -625,6 +626,19 @@ async function testMetadataAgentTool() {
   }
 }
 
+function testSunoScanPrefersExports() {
+  const root = tempStore();
+  const archive = path.join(root, 'aaa-archive');
+  fs.mkdirSync(archive);
+  for (let i = 0; i < 200; i += 1) {
+    fs.writeFileSync(path.join(archive, `clip-${i}.mp3`), 'x');
+  }
+  fs.mkdirSync(path.join(root, 'suno'));
+  fs.writeFileSync(path.join(root, 'suno', 'real-export.mp3'), 'x');
+  const files = listSunoExports(root);
+  expect(files.length === 1 && files[0] === 'suno/real-export.mp3', `suno files ${files.join(',')}`);
+}
+
 function testSourcesStayLocal() {
   const dir = path.join(__dirname, '../src/modules/music-release');
   const banned = ['distrokid.com', 'spotify.com', 'api.spotify.com', 'openai.com', 'api.x.ai', 'stripe.com'];
@@ -640,6 +654,7 @@ function testSourcesStayLocal() {
 async function main() {
   testModuleShape();
   testExampleFile();
+  testSunoScanPrefersExports();
   testSourcesStayLocal();
   testQueueRoundTrip();
   await testFreeStepsThenGate();

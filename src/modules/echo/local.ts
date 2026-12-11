@@ -146,7 +146,7 @@ export async function echoTask(
       module: 'echo',
       status: 'refused',
       fields: {
-        task: clipLine(text, 300),
+        task: 'refused',
         followUpId: 'none',
         detail: 'No follow-up was queued. Echo does not collect credentials or keystrokes.',
       },

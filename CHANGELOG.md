@@ -8,6 +8,7 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 
 - `music_generate_metadata` reads Suno export filenames from the open project, drafts DistroKid track titles and release notes on local Ollama, and writes `.jewbot/music-release.json`.
 - DistroKid login, Spotify login, and payment stay blocked human gates. Every run writes `.jewbot/receipts/<id>.md` with `spend: $0`.
+- Suno export filenames are collected before unrelated audio can fill the scan.
 
 ### TwinRent publish prep
 
@@ -17,7 +18,8 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 ### Echo worker
 
 - `echo_task` still answers on local Ollama after `assertLocalSpendOnly`, then enqueues a follow-up on `.jewbot/cascade.json`. The runner is not started and human gates are not approved.
-- Every Echo run writes `.jewbot/receipts/<id>.md` with the timestamp, module, receipt id, follow-up task id, status, and `spend: $0`. A credential or keystroke task writes a refused receipt and does not enqueue.
+- Every Echo run writes `.jewbot/receipts/<id>.md` with the timestamp, module, receipt id, follow-up task id, status, and `spend: $0`. A credential or keystroke task writes a refused receipt that does not store the task text, and does not enqueue.
+- A follow-up is appended on the cascade runner already open for that project. A `running` task on disk stays running.
 
 ### Desktop agent flow
 
