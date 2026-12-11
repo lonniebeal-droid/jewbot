@@ -194,6 +194,13 @@ declare global {
           detail?: string;
         }>
       >;
+      restartOllama: () => Promise<{
+        ok: boolean;
+        reason?: string;
+        host?: string;
+        models?: string[];
+        modules?: Array<{ id: string; health: 'ok' | 'down'; detail?: string }>;
+      }>;
       onCascadeEvent: (cb: (snap: {
         runState: string;
         error: string | null;

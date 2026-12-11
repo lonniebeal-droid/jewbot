@@ -3,7 +3,7 @@ import { app, BrowserWindow, dialog, ipcMain, WebContents } from 'electron';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { chatStream, ChatMessage, defaultOllamaConfig, probeOllama } from '../modules/llm';
+import { autostartOllamaOnBoot, chatStream, ChatMessage, defaultOllamaConfig, probeOllama, restartOllamaServe } from '../modules/llm';
 import { defaultTerminal, TerminalStartResult } from '../modules/terminal';
 import {
   createScriptedClientFactory,
@@ -34,7 +34,7 @@ import { AgentLoop, AgentStreamEvent, DestructiveConfirmRequest, EditConfirmRequ
 import { loadSession, saveSession, type PendingApproval, type PersistedSession, type SessionMessage } from '../modules/session/store';
 import { CascadeAgentOutcome, CascadeRunner, CascadeTask } from '../modules/cascade';
 import { assertLocalSpendOnly, defaultSafetyConfig, issueConfirmation, SafetyDecision } from '../modules/safety';
-import { bootModules, listModuleHealth, shutdownModules } from '../modules/plugin';
+import { bootModules, listModuleHealth, resetOllamaHealthCache, shutdownModules } from '../modules/plugin';
 
 let mainWindow: BrowserWindow | null = null;
 let projectRoot = resolveInitialRoot();
@@ -196,10 +196,10 @@ async function runUiSmoke(win: BrowserWindow): Promise<void> {
     }
     const report = (await win.webContents.executeJavaScript(`
       (async () => {
-        const ids = ['milestone','version','aboutOpen','aboutModal','aboutBody','aboutClose','goal','send','stop','transcript','status','openProject','modeAgent','modeChat','projectRoot','termCommand','termRun','termKill','termOut','confirmModal','confirmYes','confirmNo','confirmCommand','confirmBlurb','sshHost','sshConnect','sshDisconnect','sshHosts','sshSessions','sshOut','sshCommand','sshRun','sshKill','sshState','sshHostModal','sshHostYes','sshHostNo','sshHostFingerprint','sshSecretModal','sshSecretInput','sshSecretOk','cascadeList','cascadeState','cascadeStart','cascadePause','cascadeStop','cascadeTitle','cascadePrompt','cascadeAccept','cascadeAdd','modulesList','modulesState'];
+        const ids = ['milestone','version','aboutOpen','aboutModal','aboutBody','aboutClose','goal','send','stop','transcript','status','openProject','modeAgent','modeChat','projectRoot','termCommand','termRun','termKill','termOut','confirmModal','confirmYes','confirmNo','confirmCommand','confirmBlurb','sshHost','sshConnect','sshDisconnect','sshHosts','sshSessions','sshOut','sshCommand','sshRun','sshKill','sshState','sshHostModal','sshHostYes','sshHostNo','sshHostFingerprint','sshSecretModal','sshSecretInput','sshSecretOk','cascadeList','cascadeState','cascadeStart','cascadePause','cascadeStop','cascadeTitle','cascadePrompt','cascadeAccept','cascadeAdd','modulesList','modulesState','ollamaRestart'];
         const missing = ids.filter((id) => !document.getElementById(id));
         const bridge = window.jewbot || {};
-        const hasBridge = ['status','startAgent','startChat','sessionLoad','sessionSave','sessionResolve','cancelStream','onStreamEvent','pickProjectRoot','terminalStart','terminalConfirm','terminalKill','confirmReply','onTerminalEvent','editReply','editUndo','sshList','sshConnect','sshDisconnect','sshExec','sshConfirm','sshKill','sshHostKeyReply','sshSecretReply','onSshEvent','cascadeList','cascadeAdd','cascadeStart','cascadePause','cascadeStop','cascadeRequeue','cascadeRemove','onCascadeEvent','modulesList'].every((k) => typeof bridge[k] === 'function');
+        const hasBridge = ['status','startAgent','startChat','sessionLoad','sessionSave','sessionResolve','cancelStream','onStreamEvent','pickProjectRoot','terminalStart','terminalConfirm','terminalKill','confirmReply','onTerminalEvent','editReply','editUndo','sshList','sshConnect','sshDisconnect','sshExec','sshConfirm','sshKill','sshHostKeyReply','sshSecretReply','onSshEvent','cascadeList','cascadeAdd','cascadeStart','cascadePause','cascadeStop','cascadeRequeue','cascadeRemove','onCascadeEvent','modulesList','restartOllama'].every((k) => typeof bridge[k] === 'function');
         let status = null;
         let statusError = null;
         try { status = await window.jewbot.status(); }
@@ -563,6 +563,12 @@ app.whenReady().then(async () => {
 
   if (process.env.JEWBOT_UI_SMOKE === '1') prepareUiSmokeSsh();
   try {
+    await autostartOllamaOnBoot();
+    resetOllamaHealthCache();
+  } catch (err) {
+    console.warn(`ollama autostart: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
     await bootModules();
   } catch (err) {
     console.warn(`module boot: ${err instanceof Error ? err.message : String(err)}`);
@@ -572,6 +578,17 @@ app.whenReady().then(async () => {
   createWindow();
 
   ipcMain.handle('jewbot:modules', async () => listModuleHealth());
+
+  ipcMain.handle('jewbot:ollamaRestart', async () => {
+    try {
+      const result = await restartOllamaServe();
+      resetOllamaHealthCache();
+      const modules = await listModuleHealth();
+      return { ok: result.ok, reason: result.reason, host: result.host, models: result.models, modules };
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  });
 
   ipcMain.handle('jewbot:status', async () => {
     const cfg = defaultOllamaConfig();
@@ -1886,14 +1903,32 @@ function smokeCascadeExecute(task: CascadeTask, signal: AbortSignal): Promise<Ca
   });
 }
 
-function asCascadeAdd(v: unknown): { title: string; prompt: string; acceptance?: string } | null {
+function asCascadeAdd(v: unknown): {
+  title: string;
+  prompt: string;
+  acceptance?: string;
+  max_steps?: number;
+  max_wall_time_sec?: number;
+} | null {
   if (!v || typeof v !== 'object') return null;
   const o = v as Record<string, unknown>;
   if (typeof o.title !== 'string' || typeof o.prompt !== 'string') return null;
   if (o.acceptance !== undefined && typeof o.acceptance !== 'string') return null;
+  const max_steps = optionalBudget(o.max_steps);
+  const max_wall_time_sec = optionalBudget(o.max_wall_time_sec);
+  if (o.max_steps != null && max_steps === undefined) return null;
+  if (o.max_wall_time_sec != null && max_wall_time_sec === undefined) return null;
   return {
     title: o.title,
     prompt: o.prompt,
     acceptance: typeof o.acceptance === 'string' ? o.acceptance : undefined,
+    max_steps,
+    max_wall_time_sec,
   };
+}
+
+function optionalBudget(value: unknown): number | undefined {
+  if (value == null) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return undefined;
+  return Math.floor(value);
 }

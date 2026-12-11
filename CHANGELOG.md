@@ -4,6 +4,11 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 
 ## 0.6.0 (unreleased)
 
+### Cascade budget and Ollama autostart
+
+- A cascade task may set `max_steps` and `max_wall_time_sec` in `.jewbot/cascade.json`. Absent fields keep the env defaults (`JEWBOT_CASCADE_MAX_STEPS` 8, `JEWBOT_CASCADE_MAX_MS` 180000). The receipt names the budget and whether it was a per-task override or the default.
+- On boot, before module health checks, Jewbot probes local Ollama and the host registry. When `127.0.0.1:11434` is down and `JEWBOT_OLLAMA_AUTOSTART` is not `0`, it starts `ollama serve` in the background (`~/.jewbot/ollama.log`) and polls `/api/tags`. Success logs `OLLAMA_AUTOSTART_OK`. Failure marks the Ollama module down with `autostart_failed` and does not block boot. The Modules panel has **Restart Ollama**.
+
 ### Desktop agent flow
 
 - SSH sessions for a saved device dial `tailscale_ip` when that field is set. `remote_read` and `remote_write` use the open SFTP session, and a remote write still waits for Accept.
