@@ -272,7 +272,7 @@ Muse keeps five release blockers (private authenticated model URL, live Gmail an
 
 ### Music release checklist
 
-The music module is a local checklist for the JU Music weekly album pipeline. The queue is `.jewbot/music-release.json` in the open project (gitignored). Copy [docs/examples/music-release.example.json](docs/examples/music-release.example.json) to start a week. The agent tools are `music_list_releases`, `music_next_free`, and `music_mark`. A host argument on those calls is ignored. Free steps are the track list and release notes. Empty notes can be drafted on local Ollama. DistroKid, Spotify login, and payment are marked `blocked` and are not automated. See [docs/migrations/music-release.md](docs/migrations/music-release.md).
+The music module is a local checklist for the JU Music weekly album pipeline. The queue is `.jewbot/music-release.json` in the open project (gitignored). Copy [docs/examples/music-release.example.json](docs/examples/music-release.example.json) to start a week. The agent tools are `music_list_releases`, `music_next_free`, `music_mark`, and `music_generate_metadata`. A host argument on those calls is ignored. Free steps are the track list and release notes. Empty notes can be drafted on local Ollama. `music_generate_metadata` reads Suno export filenames and drafts DistroKid titles and release notes on local Ollama, then writes `.jewbot/music-release.json` and a `$0` receipt. DistroKid login, Spotify login, and payment are marked `blocked` and are not automated. See [docs/migrations/music-release.md](docs/migrations/music-release.md).
 
 ### Modules
 

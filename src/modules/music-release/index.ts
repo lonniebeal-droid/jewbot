@@ -10,6 +10,7 @@ import type { OllamaConfig } from '../llm/ollama';
 import { pingLocalOllama } from '../plugin/health';
 import type { JewbotModule } from '../plugin/types';
 import { draftReleaseNotes } from './draft';
+import { musicGenerateMetadata, type MusicMetadataResult } from './metadata';
 import {
   blockRelease,
   humanGateFromFlags,
@@ -34,6 +35,8 @@ export type {
   MusicReleaseStep,
   MusicStoreOptions,
   MusicTrack,
+  MusicGeneratedMetadata,
+  MusicHumanGate,
 } from './queue';
 export {
   addMusicRelease,
@@ -46,6 +49,8 @@ export {
   QUEUE_VERSION,
 } from './queue';
 export { assertMusicDraftLocal, draftPrompt, draftReleaseNotes, resolveMusicDraftConfig } from './draft';
+export { listSunoExports, metadataPrompt, musicGenerateMetadata } from './metadata';
+export type { MusicMetadataRequest, MusicMetadataResult } from './metadata';
 
 export interface MusicNextFreeOptions extends MusicStoreOptions, MusicGateFlags {
   /** When true, empty notes are drafted on local Ollama. Default is off. */
@@ -91,6 +96,11 @@ export const jewbotModule: JewbotModule = {
       description:
         'Set a release to pending, blocked, or done in the local file. Marking done records the owner’s own gate. It does not upload or pay.',
     },
+    {
+      name: 'music_generate_metadata',
+      description:
+        'Read Suno export filenames in the open project and draft DistroKid track titles plus release notes on local Ollama. Writes .jewbot/music-release.json. DistroKid login, Spotify login, and payment stay blocked.',
+    },
   ],
   health: pingLocalOllama,
 };
@@ -114,6 +124,14 @@ export function formatMusicRelease(release: MusicRelease): string {
 export function formatMusicList(releases: MusicRelease[]): string {
   if (!releases.length) return 'No music releases in .jewbot/music-release.json.';
   return releases.map(formatMusicRelease).join('\n');
+}
+
+export function formatMusicMetadata(result: MusicMetadataResult): string {
+  const titles = result.tracks.length
+    ? result.tracks.map((track) => `${track.title} [${track.file}]`).join(', ')
+    : '(no titles)';
+  const gates = result.gates.map((gate) => `${gate.id}=${gate.status}`).join(', ');
+  return `${result.status} humanGate spend=${result.spend}: ${titles}\ngates: ${gates}\n${result.releaseNotes}`;
 }
 
 export function formatMusicNext(next: MusicNextFreeResult): string {
@@ -219,7 +237,7 @@ export async function runMusicTool(
   name: string,
   args: Record<string, unknown> = {},
   options: MusicToolOptions = {},
-): Promise<MusicNextFreeResult | MusicRelease | { releases: MusicRelease[] }> {
+): Promise<MusicNextFreeResult | MusicRelease | MusicMetadataResult | { releases: MusicRelease[] }> {
   if (name === 'music_list_releases') {
     return { releases: musicListReleases({ storeRoot: options.storeRoot }) };
   }
@@ -246,8 +264,17 @@ export async function runMusicTool(
     if (typeof args.reason === 'string') input.reason = args.reason;
     return musicMark(input, { storeRoot: options.storeRoot });
   }
+  if (name === 'music_generate_metadata') {
+    return musicGenerateMetadata({
+      storeRoot: options.storeRoot,
+      projectRoot: typeof args.projectRoot === 'string' ? args.projectRoot : options.storeRoot,
+      config: options.config,
+      signal: options.signal,
+      ...flagsFrom(args),
+    });
+  }
   throw new Error(
-    `Unknown music tool: ${name}. Live tools: music_list_releases, music_next_free, music_mark.`,
+    `Unknown music tool: ${name}. Live tools: music_list_releases, music_next_free, music_mark, music_generate_metadata.`,
   );
 }
 

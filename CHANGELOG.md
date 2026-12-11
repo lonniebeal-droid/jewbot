@@ -4,6 +4,11 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 
 ## 0.6.0 (unreleased)
 
+### Music release metadata
+
+- `music_generate_metadata` reads Suno export filenames from the open project, drafts DistroKid track titles and release notes on local Ollama, and writes `.jewbot/music-release.json`.
+- DistroKid login, Spotify login, and payment stay blocked human gates. Every run writes `.jewbot/receipts/<id>.md` with `spend: $0`.
+
 ### TwinRent publish prep
 
 - `twinrent_mark` advances title, description, photos, and price on `.jewbot/twinrent-plan.json`. Publish stays blocked and cannot be marked done.
