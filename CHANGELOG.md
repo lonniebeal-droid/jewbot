@@ -4,6 +4,11 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 
 ## 0.6.0 (unreleased)
 
+### TwinRent publish prep
+
+- `twinrent_mark` advances title, description, photos, and price on `.jewbot/twinrent-plan.json`. Publish stays blocked and cannot be marked done.
+- `twinrent_draft` still uses local Ollama after `assertLocalSpendOnly` and now stores the staged note on that plan. Every draft and mark writes `.jewbot/receipts/<id>.md` with `spend: $0`.
+
 ### Echo worker
 
 - `echo_task` still answers on local Ollama after `assertLocalSpendOnly`, then enqueues a follow-up on `.jewbot/cascade.json`. The runner is not started and human gates are not approved.

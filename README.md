@@ -284,7 +284,7 @@ Echo is a local worker, not a stub. It uses Ollama at `http://127.0.0.1:11434` w
 
 ### TwinRent
 
-TwinRent is a local listing checklist, not a stub. `twinrent_list`, `twinrent_next`, and `twinrent_mark` use `.jewbot/twinrent-plan.json` in the open project and store only step ids and statuses. The publish step stays blocked. `health()` pings local Ollama at `http://127.0.0.1:11434` on `/api/tags`. `twinrent_draft` sends unit facts through `src/modules/llm/ollama.ts` after `assertLocalSpendOnly`. It does not publish, log into a rental site, or collect credentials, keystrokes, or tenant contacts. A non-local host is refused even when `JEWBOT_ALLOW_PAID=1`.
+TwinRent is a local listing checklist, not a stub. `twinrent_list`, `twinrent_next`, and `twinrent_mark` use `.jewbot/twinrent-plan.json` in the open project. Step rows store ids and statuses. `twinrent_mark` advances a publish-prep checklist (title, description, photos, price) and keeps the publish step blocked. `health()` pings local Ollama at `http://127.0.0.1:11434` on `/api/tags`. `twinrent_draft` sends unit facts through `src/modules/llm/ollama.ts` after `assertLocalSpendOnly` and stages the note on that plan. It does not publish, log into a rental site, or collect credentials, keystrokes, or tenant contacts. A non-local host is refused even when `JEWBOT_ALLOW_PAID=1`. Drafts and marks write `.jewbot/receipts/<id>.md` with `spend: $0`.
 
 ### LAN Ollama hosts
 

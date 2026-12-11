@@ -7,6 +7,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as modules from '../src/modules';
 import {
+  advancePublishPrep,
   assertTwinrentLocal,
   isSensitiveListingFacts,
   jewbotModule,
@@ -252,6 +253,69 @@ async function testHealthPing() {
   }
 }
 
+async function testPublishPrepChecklist() {
+  const original = globalThis.fetch;
+  const root = tempRoot();
+  globalThis.fetch = async (input: RequestInfo | URL) => {
+    expect(String(input) === `${TWINRENT_HOST}/api/chat`, `prep chat url ${String(input)}`);
+    return new Response(ndjson('Sunny 2-bedroom near the park. Available June 1.'), { status: 200 });
+  };
+  try {
+    const draft = await twinrentDraft('2 bed, $1400, available June 1', undefined, { storeRoot: root });
+    expect(draft.published === false && draft.status === 'staged', 'draft stages locally');
+    expect(draft.spendAmount === '$0', 'draft spend is $0');
+    const file = path.join(root, '.jewbot', 'twinrent-plan.json');
+    const staged = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+      draft?: { facts?: string; note?: string };
+      humanGates?: { publish?: { status?: string; autoPublish?: boolean } };
+    };
+    expect(staged.draft?.facts === '2 bed, $1400, available June 1', 'facts are staged');
+    expect((staged.draft?.note || '').includes('2-bedroom'), 'note is staged');
+    expect(staged.humanGates?.publish?.status === 'blocked' && staged.humanGates.publish.autoPublish === false, 'publish gate is stored blocked');
+    const draftReceipt = fs.readFileSync(path.join(root, draft.receipt), 'utf8');
+    expect(draftReceipt.includes('module: twinrent') && draftReceipt.includes('spend: $0'), 'draft receipt');
+    expect(draftReceipt.includes(`id: ${draft.receiptId}`) && draftReceipt.includes('timestamp:'), 'draft receipt identity');
+
+    const advanced = advancePublishPrep(root, {
+      title: 'Sunny 2-bedroom',
+      description: 'Available June 1. Two bedrooms.',
+      photos: ['front.jpg', 'kitchen.jpg'],
+      price: '$1400',
+    });
+    expect(advanced.published === false && advanced.humanGate === true, 'advance does not publish');
+    expect(advanced.spend === '$0', 'advance spend is $0');
+    expect(advanced.checklist.map((item) => `${item.id}:${item.status}`).join() === 'title:done,description:done,photos:done,price:done,publish:blocked', `checklist ${JSON.stringify(advanced.checklist)}`);
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+      steps: Array<{ id: string; status: string; title?: string }>;
+      draft?: { title?: string; description?: string; photos?: string[]; price?: string };
+      publishPrep?: Record<string, string>;
+      humanGates?: { publish?: { status?: string; autoPublish?: boolean } };
+    };
+    expect(stored.steps.every((step) => step.title === undefined), 'step rows still store no titles');
+    expect(stored.steps.find((step) => step.id === 'publish')?.status === 'blocked', 'publish step stays blocked');
+    expect(stored.draft?.title === 'Sunny 2-bedroom', 'title staged');
+    expect(stored.draft?.description === 'Available June 1. Two bedrooms.', 'description staged');
+    expect(stored.draft?.photos?.join() === 'front.jpg,kitchen.jpg', 'photos list staged');
+    expect(stored.draft?.price === '$1400', 'price staged');
+    expect(stored.publishPrep?.publish === 'blocked', 'publishPrep cannot flip publish');
+    expect(stored.humanGates?.publish?.autoPublish === false, 'auto publish stays off');
+    const markReceipt = fs.readFileSync(path.join(root, advanced.receipt), 'utf8');
+    expect(markReceipt.includes('timestamp:') && markReceipt.includes('module: twinrent'), 'mark receipt header');
+    expect(markReceipt.includes(`id: ${advanced.receiptId}`), 'mark receipt id');
+    expect(markReceipt.includes('spend: $0'), 'mark receipt spend');
+    expect(/status: (advanced|blocked)/.test(markReceipt), 'mark receipt status');
+
+    const before = fs.readFileSync(file, 'utf8');
+    await expectThrow(() => markStep('publish', 'done', root), /does not publish/, 'publish cannot be marked done');
+    expect(fs.readFileSync(file, 'utf8') === before, 'refused publish left the plan untouched');
+    const listed = listSteps(root);
+    expect(listed.steps.find((step) => step.id === 'publish')?.status === 'blocked', 'list still shows publish blocked');
+    expect(listed.humanGate === true, 'list keeps the human gate');
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
 async function main() {
   testModuleShape();
   testReadmeAndSources();
@@ -260,6 +324,7 @@ async function main() {
   await testDraftUsesLocalOllama();
   await testSensitiveNeverFetches();
   await testHealthPing();
+  await testPublishPrepChecklist();
   console.log('smoke-twinrent: PASS');
 }
 
