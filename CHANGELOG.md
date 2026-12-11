@@ -4,6 +4,23 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 
 ## 0.6.0 (unreleased)
 
+### Music release metadata
+
+- `music_generate_metadata` reads Suno export filenames from the open project, drafts DistroKid track titles and release notes on local Ollama, and writes `.jewbot/music-release.json`.
+- DistroKid login, Spotify login, and payment stay blocked human gates. Every run writes `.jewbot/receipts/<id>.md` with `spend: $0`.
+- Suno export filenames are collected before unrelated audio can fill the scan.
+
+### TwinRent publish prep
+
+- `twinrent_mark` advances title, description, photos, and price on `.jewbot/twinrent-plan.json`. Publish stays blocked and cannot be marked done.
+- `twinrent_draft` still uses local Ollama after `assertLocalSpendOnly` and now stores the staged note on that plan. Every draft and mark writes `.jewbot/receipts/<id>.md` with `spend: $0`.
+
+### Echo worker
+
+- `echo_task` still answers on local Ollama after `assertLocalSpendOnly`, then enqueues a follow-up on `.jewbot/cascade.json`. The runner is not started and human gates are not approved.
+- Every Echo run writes `.jewbot/receipts/<id>.md` with the timestamp, module, receipt id, follow-up task id, status, and `spend: $0`. A credential or keystroke task writes a refused receipt that does not store the task text, and does not enqueue.
+- A follow-up is appended on the cascade runner already open for that project. A `running` task on disk stays running.
+
 ### Desktop agent flow
 
 - SSH sessions for a saved device dial `tailscale_ip` when that field is set. `remote_read` and `remote_write` use the open SFTP session, and a remote write still waits for Accept.

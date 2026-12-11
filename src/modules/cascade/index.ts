@@ -136,6 +136,7 @@ export class CascadeRunner extends EventEmitter {
   private inflight: AbortController | null = null;
   private abortCause: AbortCause = null;
   private gateReason: string | null = null;
+  private registeredKeys: string[] = [];
 
   constructor(deps: CascadeDeps) {
     super();
@@ -150,6 +151,7 @@ export class CascadeRunner extends EventEmitter {
     this.maxSteps = clampInt(deps.maxSteps ?? envInt('JEWBOT_CASCADE_MAX_STEPS', DEFAULT_MAX_STEPS), 1, 24);
     this.maxWallMs = clampInt(deps.maxWallMs ?? envInt('JEWBOT_CASCADE_MAX_MS', DEFAULT_MAX_WALL_MS), 50, 30 * 60 * 1000);
     this.load();
+    this.registerSelf();
   }
 
   /** Point the queue and the agent at another project. Stops the current run. */
@@ -163,7 +165,19 @@ export class CascadeRunner extends EventEmitter {
     this.files = next.files;
     this.context = next.context;
     this.load();
+    this.registerSelf();
     this.publish();
+  }
+
+  /** Remember this runner so a same-process enqueue updates its memory instead of a second copy. */
+  private registerSelf(): void {
+    const keys = rootKeys(this.storeRoot);
+    for (const key of this.registeredKeys) {
+      if (keys.includes(key)) continue;
+      if (runnersByRoot.get(key)?.deref() === this) runnersByRoot.delete(key);
+    }
+    for (const key of keys) runnersByRoot.set(key, new WeakRef(this));
+    this.registeredKeys = keys;
   }
 
   snapshot(): CascadeSnapshot {
@@ -738,4 +752,95 @@ function assertInside(root: string, target: string): void {
   if (resolved !== resolvedRoot && !resolved.startsWith(resolvedRoot + path.sep)) {
     throw new Error('Cascade path escapes the project root.');
   }
+}
+
+const runnersByRoot = new Map<string, WeakRef<CascadeRunner>>();
+
+function rootKeys(storeRoot: string): string[] {
+  const resolved = path.resolve(storeRoot);
+  const keys = [resolved];
+  try {
+    const real = fs.realpathSync(resolved);
+    if (real !== resolved) keys.push(real);
+  } catch {
+    // The directory may not exist yet. path.resolve is still the lookup key.
+  }
+  return keys;
+}
+
+function lookupRunner(storeRoot: string): CascadeRunner | undefined {
+  for (const key of rootKeys(storeRoot)) {
+    const runner = runnersByRoot.get(key)?.deref();
+    if (runner) return runner;
+    if (runnersByRoot.has(key)) runnersByRoot.delete(key);
+  }
+  return undefined;
+}
+
+/**
+ * Append one pending task to the open cascade queue.
+ * A runner already alive for this project (the desktop queue) receives the task
+ * in memory. Otherwise the JSON file is updated in place. A `running` task is
+ * left running. This does not start the runner and does not approve a human gate.
+ */
+export function enqueueCascadeTask(storeRoot: string, input: CascadeEnqueueInput): CascadeTask {
+  const root = path.resolve(storeRoot);
+  if (!fs.existsSync(root)) throw new Error(`Cascade store root is not a directory: ${root}`);
+  const stat = fs.lstatSync(root);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Cascade store root is not a real directory: ${root}`);
+  }
+  const real = fs.realpathSync(root);
+  const jewbot = path.join(real, '.jewbot');
+  if (fs.existsSync(jewbot) && fs.lstatSync(jewbot).isSymbolicLink()) {
+    throw new Error('Refusing to follow a symlinked .jewbot directory.');
+  }
+  const live = lookupRunner(real);
+  if (live) return live.enqueue(input);
+  return appendCascadeFile(real, input);
+}
+
+function appendCascadeFile(real: string, input: CascadeEnqueueInput): CascadeTask {
+  const file = path.join(real, '.jewbot', 'cascade.json');
+  assertInside(real, file);
+  let tasks: unknown[] = [];
+  if (fs.existsSync(file)) {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error('Cascade queue file is not a regular file. It was left untouched.');
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      throw new Error('Cascade queue file is not valid JSON. It was left untouched.');
+    }
+    if (!parsed || typeof parsed !== 'object' || (parsed as { version?: unknown }).version !== QUEUE_VERSION) {
+      throw new Error('Cascade queue file version is not supported. It was left untouched.');
+    }
+    const raw = (parsed as { tasks?: unknown }).tasks;
+    if (!Array.isArray(raw)) throw new Error('Cascade queue file has no tasks array. It was left untouched.');
+    tasks = raw.slice();
+  }
+  if (tasks.length >= MAX_TASKS) throw new Error(`Cascade queue is full (${MAX_TASKS}).`);
+  const now = new Date().toISOString();
+  const task: CascadeTask = {
+    id: newTaskId(),
+    title: cleanLine(input.title, MAX_TITLE, 'title'),
+    prompt: cleanText(input.prompt, MAX_PROMPT, 'prompt'),
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+  const acceptance = cleanAcceptance(input.acceptance);
+  if (acceptance) task.acceptance = acceptance;
+  tasks.push(task);
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (fs.lstatSync(dir).isSymbolicLink()) throw new Error('Refusing to follow a symlinked .jewbot directory.');
+  const body = JSON.stringify({ version: QUEUE_VERSION, tasks }, null, 2) + '\n';
+  const tmp = path.join(dir, `.cascade.${process.pid}.tmp`);
+  fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, file);
+  return cloneTask(task);
 }

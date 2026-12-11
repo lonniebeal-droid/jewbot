@@ -272,7 +272,7 @@ Muse keeps five release blockers (private authenticated model URL, live Gmail an
 
 ### Music release checklist
 
-The music module is a local checklist for the JU Music weekly album pipeline. The queue is `.jewbot/music-release.json` in the open project (gitignored). Copy [docs/examples/music-release.example.json](docs/examples/music-release.example.json) to start a week. The agent tools are `music_list_releases`, `music_next_free`, and `music_mark`. A host argument on those calls is ignored. Free steps are the track list and release notes. Empty notes can be drafted on local Ollama. DistroKid, Spotify login, and payment are marked `blocked` and are not automated. See [docs/migrations/music-release.md](docs/migrations/music-release.md).
+The music module is a local checklist for the JU Music weekly album pipeline. The queue is `.jewbot/music-release.json` in the open project (gitignored). Copy [docs/examples/music-release.example.json](docs/examples/music-release.example.json) to start a week. The agent tools are `music_list_releases`, `music_next_free`, `music_mark`, and `music_generate_metadata`. A host argument on those calls is ignored. Free steps are the track list and release notes. Empty notes can be drafted on local Ollama. `music_generate_metadata` reads Suno export filenames and drafts DistroKid titles and release notes on local Ollama, then writes `.jewbot/music-release.json` and a `$0` receipt. DistroKid login, Spotify login, and payment are marked `blocked` and are not automated. See [docs/migrations/music-release.md](docs/migrations/music-release.md).
 
 ### Modules
 
@@ -280,11 +280,11 @@ The **Modules** panel lists every registered module and whether its health check
 
 ### Echo
 
-Echo is a local worker, not a stub. It uses Ollama at `http://127.0.0.1:11434` with model `tinyllama`. `health()` pings `/api/tags`. `echo_task` sends one task through `src/modules/llm/ollama.ts` after `assertLocalSpendOnly`. A non-local host is refused even when `JEWBOT_ALLOW_PAID=1`. Echo does not collect credentials or keystrokes, and it does not call a cloud agent.
+Echo is a local worker, not a stub. It uses Ollama at `http://127.0.0.1:11434` with model `tinyllama`. `health()` pings `/api/tags`. `echo_task` sends one task through `src/modules/llm/ollama.ts` after `assertLocalSpendOnly`, then enqueues a follow-up on `.jewbot/cascade.json` and writes `.jewbot/receipts/<id>.md` with `spend: $0`. A non-local host is refused even when `JEWBOT_ALLOW_PAID=1`. Echo does not collect credentials or keystrokes, and it does not call a cloud agent.
 
 ### TwinRent
 
-TwinRent is a local listing checklist, not a stub. `twinrent_list`, `twinrent_next`, and `twinrent_mark` use `.jewbot/twinrent-plan.json` in the open project and store only step ids and statuses. The publish step stays blocked. `health()` pings local Ollama at `http://127.0.0.1:11434` on `/api/tags`. `twinrent_draft` sends unit facts through `src/modules/llm/ollama.ts` after `assertLocalSpendOnly`. It does not publish, log into a rental site, or collect credentials, keystrokes, or tenant contacts. A non-local host is refused even when `JEWBOT_ALLOW_PAID=1`.
+TwinRent is a local listing checklist, not a stub. `twinrent_list`, `twinrent_next`, and `twinrent_mark` use `.jewbot/twinrent-plan.json` in the open project. Step rows store ids and statuses. `twinrent_mark` advances a publish-prep checklist (title, description, photos, price) and keeps the publish step blocked. `health()` pings local Ollama at `http://127.0.0.1:11434` on `/api/tags`. `twinrent_draft` sends unit facts through `src/modules/llm/ollama.ts` after `assertLocalSpendOnly` and stages the note on that plan. It does not publish, log into a rental site, or collect credentials, keystrokes, or tenant contacts. A non-local host is refused even when `JEWBOT_ALLOW_PAID=1`. Drafts and marks write `.jewbot/receipts/<id>.md` with `spend: $0`.
 
 ### LAN Ollama hosts
 
