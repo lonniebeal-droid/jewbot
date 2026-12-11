@@ -9,6 +9,8 @@ export {
   ollamaAutostartFailure,
   probeTargets,
   resetOllamaAutostartForTests,
+  pidsFromLsof,
+  pidsFromNetstat,
   restartOllamaServe,
 } from './autostart';
 export type { OllamaAutostartOptions, OllamaAutostartResult, OllamaProbeResult, ServeHandle } from './autostart';

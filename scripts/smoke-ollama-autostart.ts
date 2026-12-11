@@ -10,6 +10,8 @@ import {
   hubOllamaHealth,
   LOCAL_OLLAMA_HOST,
   ollamaAutostartFailure,
+  pidsFromLsof,
+  pidsFromNetstat,
   resetOllamaAutostartForTests,
   restartOllamaServe,
   type ServeHandle,
@@ -21,6 +23,20 @@ function expect(cond: boolean, msg: string) {
 
 function instantSleep(): Promise<void> {
   return Promise.resolve();
+}
+
+/** Sleep advances this clock, so a poll loop cannot spin on a frozen Date.now. */
+function clock() {
+  let t = 0;
+  return {
+    now: () => t,
+    advance(ms: number) {
+      t += ms;
+    },
+    sleep: async (ms: number) => {
+      t += ms;
+    },
+  };
 }
 
 function handle(pid: number): ServeHandle {
@@ -73,11 +89,13 @@ async function testSuccessAndHostsFile() {
   process.env.JEWBOT_OLLAMA_HOSTS_FILE = file;
   const seen: string[] = [];
   const logs: string[] = [];
+  const time = clock();
   let spawned = false;
   try {
     const result = await autostartOllamaOnBoot({
       env: {},
-      sleep: instantSleep,
+      sleep: time.sleep,
+      now: time.now,
       pollIntervalMs: 2_000,
       pollBudgetMs: 30_000,
       probe: async (host) => {
@@ -117,11 +135,13 @@ async function testFailureDoesNotBlockBoot() {
   const original = globalThis.fetch;
   process.env.JEWBOT_OLLAMA_HOSTS = 'local=http://127.0.0.1:11434';
   let continued = false;
+  const time = clock();
   try {
     const result = await autostartOllamaOnBoot({
       env: {},
       hosts: () => [LOCAL_OLLAMA_HOST],
-      sleep: instantSleep,
+      sleep: time.sleep,
+      now: time.now,
       pollIntervalMs: 2_000,
       pollBudgetMs: 4_000,
       probe: async () => ({ ok: false, models: [], error: 'down' }),
@@ -171,20 +191,29 @@ async function testRestart() {
   resetOllamaAutostartForTests();
   const stopped: Array<number | undefined> = [];
   const logs: string[] = [];
+  const time = clock();
+  let phase: 'up' | 'down' | 'fresh' = 'up';
   let spawned = 0;
   const result = await restartOllamaServe({
     env: { JEWBOT_OLLAMA_AUTOSTART: '0' },
     hosts: () => [LOCAL_OLLAMA_HOST],
-    sleep: instantSleep,
+    sleep: time.sleep,
+    now: time.now,
     pollIntervalMs: 2_000,
-    pollBudgetMs: 2_000,
-    probe: async () => ({ ok: true, models: ['qwen2.5-coder:7b'] }),
+    pollBudgetMs: 4_000,
+    probe: async () => {
+      if (phase === 'down') return { ok: false, models: [], error: 'stopped' };
+      if (phase === 'fresh') return { ok: true, models: ['qwen2.5-coder:7b'] };
+      return { ok: true, models: ['old'] };
+    },
     spawnServe: () => {
       spawned += 1;
+      phase = 'fresh';
       return handle(99);
     },
     stopServe: (proc) => {
       stopped.push(proc?.pid);
+      phase = 'down';
     },
     log: (line) => logs.push(line),
   });
@@ -193,6 +222,74 @@ async function testRestart() {
   expect(result.ok === true, `restart ${JSON.stringify(result)}`);
   expect(logs.join('\n').includes('OLLAMA_AUTOSTART_OK'), logs.join('\n') || 'restart log');
   expect(ollamaAutostartFailure() === null, 'restart success clears the failure flag');
+}
+
+async function testRestartRefusesBusyPort() {
+  resetOllamaAutostartForTests();
+  const time = clock();
+  let spawned = 0;
+  const result = await restartOllamaServe({
+    env: {},
+    hosts: () => [LOCAL_OLLAMA_HOST],
+    sleep: time.sleep,
+    now: time.now,
+    pollIntervalMs: 2_000,
+    pollBudgetMs: 2_000,
+    probe: async () => ({ ok: true, models: ['still-up'] }),
+    spawnServe: () => {
+      spawned += 1;
+      return handle(5);
+    },
+    stopServe: () => {},
+    log: () => {},
+  });
+  expect(spawned === 0, `spawned while the port was still up (${spawned})`);
+  expect(result.ok === false, 'busy port is not a successful restart');
+  expect(String(result.reason || '').includes('port still in use'), result.reason || 'missing busy-port reason');
+  expect(String(result.reason || '').includes('autostart_failed'), result.reason || 'missing autostart_failed');
+}
+
+async function testPollBudgetBoundsSlowTags() {
+  resetOllamaAutostartForTests();
+  const time = clock();
+  const timeouts: number[] = [];
+  let spawned = false;
+  let hung = 0;
+  const result = await autostartOllamaOnBoot({
+    env: {},
+    hosts: () => [LOCAL_OLLAMA_HOST],
+    sleep: time.sleep,
+    now: time.now,
+    pollIntervalMs: 2_000,
+    pollBudgetMs: 10_000,
+    probe: async (_host, timeoutMs) => {
+      timeouts.push(timeoutMs ?? -1);
+      if (!spawned) return { ok: false, models: [], error: 'down' };
+      hung += 1;
+      time.advance(timeoutMs ?? 0);
+      return { ok: false, models: [], error: 'tags timeout' };
+    },
+    spawnServe: () => {
+      spawned = true;
+      return handle(3);
+    },
+    log: () => {},
+  });
+  expect(result.ok === false, 'hung tags is a failed start');
+  expect(hung === 1, `hung probes ${hung}, wanted 1 inside the budget`);
+  expect(timeouts.every((timeout) => timeout > 0 && timeout <= 10_000), `timeouts ${timeouts.join(',')}`);
+  expect(time.now() <= 10_000, `clock ran to ${time.now()} past the 10s budget`);
+}
+
+function testListenerParsers() {
+  expect(pidsFromLsof('42\n\nnope\n42\n').join(',') === '42', 'lsof pids');
+  const netstat = [
+    '  TCP    127.0.0.1:1143     0.0.0.0:0      LISTENING       5',
+    '  TCP    127.0.0.1:11434    0.0.0.0:0      LISTENING       9',
+    '  TCP    [::1]:11434        [::]:0         LISTENING       9',
+    '  TCP    127.0.0.1:80       0.0.0.0:0      LISTENING       4',
+  ].join('\n');
+  expect(pidsFromNetstat(netstat, 11434).join(',') === '9', `netstat pids ${pidsFromNetstat(netstat, 11434).join(',')}`);
 }
 
 function testWiring() {
@@ -217,6 +314,8 @@ function testWiring() {
   expect(autostart.includes('2_000') && autostart.includes('30_000'), 'poll is 2s up to 30s');
   expect(autostart.includes('OLLAMA_AUTOSTART_OK'), 'success log line');
   expect(autostart.includes('autostart_failed'), 'failure reason');
+  expect(autostart.includes('lsof') && autostart.includes('netstat'), 'macOS and Windows can find the listener');
+  expect(autostart.includes('port still in use'), 'a busy port is a failed restart');
 }
 
 async function main() {
@@ -224,6 +323,9 @@ async function main() {
   await testSuccessAndHostsFile();
   await testFailureDoesNotBlockBoot();
   await testRestart();
+  await testRestartRefusesBusyPort();
+  await testPollBudgetBoundsSlowTags();
+  testListenerParsers();
   testWiring();
   resetOllamaAutostartForTests();
   console.log('smoke-ollama-autostart: PASS');

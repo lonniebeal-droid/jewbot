@@ -8,7 +8,7 @@
  * does not throw, so boot continues.
  */
 
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -34,10 +34,13 @@ export interface ServeHandle {
 
 export interface OllamaAutostartOptions {
   env?: NodeJS.ProcessEnv;
-  probe?: (host: string) => Promise<OllamaProbeResult>;
+  /** `timeoutMs` is the remaining poll budget. Probes must not outlive it. */
+  probe?: (host: string, timeoutMs?: number) => Promise<OllamaProbeResult>;
   spawnServe?: () => ServeHandle;
   stopServe?: (proc: ServeHandle | null) => void;
   sleep?: (ms: number) => Promise<void>;
+  /** Clock for the poll deadline. Defaults to `Date.now`. */
+  now?: () => number;
   log?: (line: string) => void;
   /** Registry URLs. Default reads the Ollama host file and env list. */
   hosts?: () => string[];
@@ -57,15 +60,18 @@ export interface OllamaAutostartResult {
 
 interface ResolvedHooks {
   env: NodeJS.ProcessEnv;
-  probe: (host: string) => Promise<OllamaProbeResult>;
+  probe: (host: string, timeoutMs?: number) => Promise<OllamaProbeResult>;
   spawnServe: () => ServeHandle;
   stopServe: (proc: ServeHandle | null) => void;
   sleep: (ms: number) => Promise<void>;
+  now: () => number;
   log: (line: string) => void;
   hosts: () => string[];
   pollIntervalMs: number;
   pollBudgetMs: number;
 }
+
+const REGISTRY_PROBE_MS = 8_000;
 
 let autostartFailure: string | null = null;
 let serveHandle: ServeHandle | null = null;
@@ -144,7 +150,19 @@ export async function restartOllamaServe(options: OllamaAutostartOptions = {}): 
   try {
     hooks.stopServe(serveHandle);
     serveHandle = null;
-    await hooks.sleep(hooks.pollIntervalMs);
+    const down = await waitUntilDown(hooks);
+    if (!down) {
+      autostartFailure = 'autostart_failed';
+      return {
+        attempted: true,
+        ok: false,
+        disabled: false,
+        host: LOCAL_OLLAMA_HOST,
+        models: [],
+        probed: [LOCAL_OLLAMA_HOST],
+        reason: 'autostart_failed port still in use',
+      };
+    }
     return await startAndPoll(hooks, [LOCAL_OLLAMA_HOST]);
   } catch (err) {
     autostartFailure = 'autostart_failed';
@@ -183,14 +201,14 @@ async function startAndPoll(hooks: ResolvedHooks, alreadyProbed: string[]): Prom
     };
   }
 
-  const polls = Math.max(1, Math.ceil(hooks.pollBudgetMs / hooks.pollIntervalMs));
-  for (let i = 0; i < polls; i++) {
+  const deadline = hooks.now() + hooks.pollBudgetMs;
+  while (hooks.now() < deadline) {
     if (spawnError) break;
-    await hooks.sleep(hooks.pollIntervalMs);
-    if (spawnError) break;
+    const remaining = deadline - hooks.now();
+    if (remaining <= 0) break;
     let probe: OllamaProbeResult;
     try {
-      probe = await hooks.probe(LOCAL_OLLAMA_HOST);
+      probe = await hooks.probe(LOCAL_OLLAMA_HOST, remaining);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       probe = { ok: false, models: [], error: message };
@@ -208,6 +226,9 @@ async function startAndPoll(hooks: ResolvedHooks, alreadyProbed: string[]): Prom
         probed: alreadyProbed,
       };
     }
+    const after = deadline - hooks.now();
+    if (after <= 0 || spawnError) break;
+    await hooks.sleep(Math.min(hooks.pollIntervalMs, after));
   }
 
   autostartFailure = 'autostart_failed';
@@ -223,12 +244,31 @@ async function startAndPoll(hooks: ResolvedHooks, alreadyProbed: string[]): Prom
   };
 }
 
+async function waitUntilDown(hooks: ResolvedHooks): Promise<boolean> {
+  const deadline = hooks.now() + hooks.pollBudgetMs;
+  while (hooks.now() < deadline) {
+    const remaining = deadline - hooks.now();
+    if (remaining <= 0) break;
+    try {
+      const probe = await hooks.probe(LOCAL_OLLAMA_HOST, remaining);
+      if (!probe.ok) return true;
+    } catch {
+      return true;
+    }
+    const after = deadline - hooks.now();
+    if (after <= 0) break;
+    await hooks.sleep(Math.min(hooks.pollIntervalMs, after));
+  }
+  return false;
+}
+
 async function probeRegistry(hooks: ResolvedHooks): Promise<Array<{ host: string; ok: boolean; models: string[] }>> {
   const targets = probeTargets(readHostList(hooks));
+  const timeout = Math.min(REGISTRY_PROBE_MS, hooks.pollBudgetMs);
   const rows: Array<{ host: string; ok: boolean; models: string[] }> = [];
   for (const host of targets) {
     try {
-      const probe = await hooks.probe(host);
+      const probe = await hooks.probe(host, timeout);
       rows.push({ host, ok: probe.ok, models: probe.models });
     } catch {
       rows.push({ host, ok: false, models: [] });
@@ -272,6 +312,7 @@ function resolveHooks(options: OllamaAutostartOptions): ResolvedHooks {
     spawnServe: options.spawnServe ?? defaultSpawn,
     stopServe: options.stopServe ?? defaultStop,
     sleep: options.sleep ?? defaultSleep,
+    now: options.now ?? (() => Date.now()),
     log: options.log ?? defaultLog,
     hosts: options.hosts ?? defaultHostList,
     pollIntervalMs: interval,
@@ -294,7 +335,7 @@ function defaultHostList(): string[] {
   }
 }
 
-async function defaultProbe(host: string): Promise<OllamaProbeResult> {
+async function defaultProbe(host: string, timeoutMs?: number): Promise<OllamaProbeResult> {
   let normalized: string;
   try {
     normalized = normalizeOllamaHost(host);
@@ -305,12 +346,16 @@ async function defaultProbe(host: string): Promise<OllamaProbeResult> {
   if (isPaidProviderHost(normalized) || !isRoutableFreeHost(normalized)) {
     return { ok: false, models: [], error: `refused ${normalized}` };
   }
-  return probeOllama({
-    host: normalized,
-    model: 'unused',
-    allowPaidApis: false,
-    allowPrivateLan: !isLocalOllamaHost(normalized),
-  });
+  const timeout = timeoutMs && timeoutMs > 0 ? timeoutMs : REGISTRY_PROBE_MS;
+  return probeOllama(
+    {
+      host: normalized,
+      model: 'unused',
+      allowPaidApis: false,
+      allowPrivateLan: !isLocalOllamaHost(normalized),
+    },
+    timeout,
+  );
 }
 
 function defaultSpawn(): ServeHandle {
@@ -345,14 +390,19 @@ function defaultStop(proc: ServeHandle | null): void {
 }
 
 function signalPid(pid: number): void {
-  try {
-    process.kill(-pid, 'SIGTERM');
-  } catch {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+  if (process.platform !== 'win32') {
     try {
-      process.kill(pid, 'SIGTERM');
+      process.kill(-pid, 'SIGTERM');
+      return;
     } catch {
-      // The process is already gone.
+      // Not a process group. Fall through to the pid itself.
     }
+  }
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    // The process is already gone.
   }
 }
 
@@ -373,8 +423,10 @@ function defaultLog(line: string): void {
   }
 }
 
-/** Linux listeners on `port`. Other platforms return an empty list. */
+/** Listeners on `port`: `/proc` on Linux, `lsof` on macOS, `netstat` on Windows. */
 function pidsListeningOn(port: number): number[] {
+  if (process.platform === 'darwin') return commandPids('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], pidsFromLsof);
+  if (process.platform === 'win32') return commandPids('netstat', ['-ano'], (text) => pidsFromNetstat(text, port));
   if (process.platform !== 'linux') return [];
   const hexPort = port.toString(16).toUpperCase().padStart(4, '0');
   const inodes = new Set<string>();
@@ -426,4 +478,39 @@ function pidsListeningOn(port: number): number[] {
     }
   }
   return pids;
+}
+
+/** PIDs from `lsof -t` (one pid per line). */
+export function pidsFromLsof(stdout: string): number[] {
+  const pids = new Set<number>();
+  for (const line of stdout.split('\n')) {
+    const pid = Number(line.trim());
+    if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+  }
+  return [...pids];
+}
+
+/** LISTENING rows from `netstat -ano` whose local address ends at `port`. */
+export function pidsFromNetstat(stdout: string, port: number): number[] {
+  const pids = new Set<number>();
+  const suffix = `:${port}`;
+  for (const line of stdout.split('\n')) {
+    if (!/LISTENING/i.test(line)) continue;
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 4) continue;
+    const local = parts[1] || '';
+    if (!local.endsWith(suffix)) continue;
+    const pid = Number(parts[parts.length - 1]);
+    if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+  }
+  return [...pids];
+}
+
+function commandPids(command: string, args: string[], parse: (text: string) => number[]): number[] {
+  try {
+    const out = execFileSync(command, args, { encoding: 'utf8', timeout: 2_000, windowsHide: true });
+    return parse(out);
+  } catch {
+    return [];
+  }
 }
