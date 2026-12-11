@@ -3,7 +3,10 @@
  * Default runtime is 127.0.0.1:11434 and model tinyllama.
  */
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
+import { CascadeRunner } from '../src/modules/cascade';
+import { ContextIndexer } from '../src/modules/context';
 import * as modules from '../src/modules';
 import {
   assertEchoLocal,
@@ -14,6 +17,9 @@ import {
   isSensitiveEchoTask,
   jewbotModule,
 } from '../src/modules/echo';
+import { FileWorkspace } from '../src/modules/files';
+import { SshManager } from '../src/modules/ssh';
+import { TerminalSession } from '../src/modules/terminal';
 
 function expect(cond: boolean, msg: string) {
   if (!cond) throw new Error(msg);
@@ -216,6 +222,85 @@ async function testHealthPing() {
   }
 }
 
+async function testDispatchesFollowUp() {
+  const original = globalThis.fetch;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jewbot-echo-'));
+  globalThis.fetch = async (input: RequestInfo | URL) => {
+    const url = String(input);
+    expect(url === `${ECHO_HOST}/api/chat`, `dispatch chat url ${url}`);
+    return new Response(ndjson('Next: check the README headings.'), { status: 200 });
+  };
+  try {
+    const reply = await echoTask('Summarize the README headings.', undefined, { storeRoot: root });
+    expect(reply.status === 'dispatched', `status ${reply.status}`);
+    expect(reply.refused === false, 'summary is dispatched');
+    expect(reply.spend === 'local-only' && reply.spendAmount === '$0', 'spend stays $0');
+    expect(!!reply.followUpId && reply.followUpId.startsWith('task_'), reply.followUpId || 'missing follow-up');
+    expect(reply.followUp?.status === 'pending', 'follow-up is pending');
+    const queue = JSON.parse(fs.readFileSync(path.join(root, '.jewbot', 'cascade.json'), 'utf8')) as {
+      version: number;
+      tasks: Array<{ id: string; status: string; title: string; prompt: string }>;
+    };
+    expect(queue.version === 1, 'queue version');
+    expect(queue.tasks.length === 1, `queued ${queue.tasks.length}`);
+    expect(queue.tasks[0].id === reply.followUpId, 'queue id matches the receipt follow-up');
+    expect(queue.tasks[0].status === 'pending', 'queued task is pending');
+    expect(queue.tasks[0].prompt.includes('Summarize the README headings.'), 'prompt keeps the original task');
+    expect(queue.tasks[0].prompt.includes('Spend is $0'), 'prompt keeps the spend line');
+    const receipt = fs.readFileSync(path.join(root, reply.receipt), 'utf8');
+    expect(receipt.includes('timestamp:'), 'receipt timestamp');
+    expect(receipt.includes('module: echo'), 'receipt module');
+    expect(receipt.includes(`id: ${reply.receiptId}`), 'receipt id');
+    expect(receipt.includes(`followUpId: ${reply.followUpId}`), 'receipt follow-up id');
+    expect(receipt.includes('status: dispatched'), 'receipt status');
+    expect(receipt.includes('spend: $0'), 'receipt spend');
+    const runner = new CascadeRunner({
+      projectRoot: root,
+      files: new FileWorkspace(root),
+      terminal: new TerminalSession(),
+      ssh: new SshManager({
+        autoload: false,
+        hostsPath: path.join(root, 'hosts.json'),
+        knownHostsPath: path.join(root, 'known_hosts.json'),
+      }),
+      context: new ContextIndexer(root),
+    });
+    const loaded = runner.list();
+    expect(loaded.length === 1 && loaded[0].id === reply.followUpId, 'cascade runner loads the follow-up');
+    expect(loaded[0].status === 'pending', 'loaded follow-up stays pending');
+  } finally {
+    globalThis.fetch = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function testSensitiveDoesNotQueue() {
+  const original = globalThis.fetch;
+  let fetches = 0;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jewbot-echo-refused-'));
+  globalThis.fetch = async () => {
+    fetches += 1;
+    throw new Error('fetch should not run');
+  };
+  try {
+    const reply = await echoTask('Please read the API key.', undefined, { storeRoot: root });
+    expect(reply.refused === true && reply.status === 'refused', 'sensitive task is refused');
+    expect(reply.followUpId === null && reply.followUp === null, 'refused task does not enqueue');
+    expect(reply.spendAmount === '$0', 'refused spend is $0');
+    expect(!fs.existsSync(path.join(root, '.jewbot', 'cascade.json')), 'refused task left the queue uncreated');
+    const receipt = fs.readFileSync(path.join(root, reply.receipt), 'utf8');
+    expect(receipt.includes('module: echo'), 'refused receipt names echo');
+    expect(receipt.includes(`id: ${reply.receiptId}`), 'refused receipt id');
+    expect(receipt.includes('status: refused'), 'refused receipt status');
+    expect(receipt.includes('spend: $0'), 'refused receipt spend');
+    expect(receipt.includes('followUpId: none'), 'refused receipt has no follow-up');
+    expect(fetches === 0, `refused task fetched ${fetches}`);
+  } finally {
+    globalThis.fetch = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testModuleShape();
   testReadmeDocumentsRuntime();
@@ -224,6 +309,8 @@ async function main() {
   await testTaskUsesTinyllama();
   await testSensitiveNeverFetches();
   await testHealthPing();
+  await testDispatchesFollowUp();
+  await testSensitiveDoesNotQueue();
   console.log('smoke-echo: PASS');
 }
 

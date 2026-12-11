@@ -739,3 +739,40 @@ function assertInside(root: string, target: string): void {
     throw new Error('Cascade path escapes the project root.');
   }
 }
+
+/**
+ * Append one pending task to `<store>/.jewbot/cascade.json`.
+ * Does not start the runner and does not approve a human gate.
+ * Callers that only need to chain work use this instead of constructing a UI runner.
+ */
+export function enqueueCascadeTask(storeRoot: string, input: CascadeEnqueueInput): CascadeTask {
+  const root = path.resolve(storeRoot);
+  if (!fs.existsSync(root)) throw new Error(`Cascade store root is not a directory: ${root}`);
+  const stat = fs.lstatSync(root);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Cascade store root is not a real directory: ${root}`);
+  }
+  const real = fs.realpathSync(root);
+  const jewbot = path.join(real, '.jewbot');
+  if (fs.existsSync(jewbot) && fs.lstatSync(jewbot).isSymbolicLink()) {
+    throw new Error('Refusing to follow a symlinked .jewbot directory.');
+  }
+  const runner = new CascadeRunner({
+    projectRoot: real,
+    storeRoot: real,
+    files: new FileWorkspace(real),
+    terminal: new TerminalSession(),
+    ssh: new SshManager({
+      autoload: false,
+      hostsPath: path.join(real, '.jewbot', 'hosts.json'),
+      knownHostsPath: path.join(real, '.jewbot', 'known_hosts.json'),
+    }),
+    context: new ContextIndexer(real),
+    llm: {
+      host: 'http://127.0.0.1:11434',
+      model: 'tinyllama',
+      allowPaidApis: false,
+    },
+  });
+  return runner.enqueue(input);
+}

@@ -280,7 +280,7 @@ The **Modules** panel lists every registered module and whether its health check
 
 ### Echo
 
-Echo is a local worker, not a stub. It uses Ollama at `http://127.0.0.1:11434` with model `tinyllama`. `health()` pings `/api/tags`. `echo_task` sends one task through `src/modules/llm/ollama.ts` after `assertLocalSpendOnly`. A non-local host is refused even when `JEWBOT_ALLOW_PAID=1`. Echo does not collect credentials or keystrokes, and it does not call a cloud agent.
+Echo is a local worker, not a stub. It uses Ollama at `http://127.0.0.1:11434` with model `tinyllama`. `health()` pings `/api/tags`. `echo_task` sends one task through `src/modules/llm/ollama.ts` after `assertLocalSpendOnly`, then enqueues a follow-up on `.jewbot/cascade.json` and writes `.jewbot/receipts/<id>.md` with `spend: $0`. A non-local host is refused even when `JEWBOT_ALLOW_PAID=1`. Echo does not collect credentials or keystrokes, and it does not call a cloud agent.
 
 ### TwinRent
 

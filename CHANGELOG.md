@@ -4,6 +4,11 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 
 ## 0.6.0 (unreleased)
 
+### Echo worker
+
+- `echo_task` still answers on local Ollama after `assertLocalSpendOnly`, then enqueues a follow-up on `.jewbot/cascade.json`. The runner is not started and human gates are not approved.
+- Every Echo run writes `.jewbot/receipts/<id>.md` with the timestamp, module, receipt id, follow-up task id, status, and `spend: $0`. A credential or keystroke task writes a refused receipt and does not enqueue.
+
 ### Desktop agent flow
 
 - SSH sessions for a saved device dial `tailscale_ip` when that field is set. `remote_read` and `remote_write` use the open SFTP session, and a remote write still waits for Accept.
