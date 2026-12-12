@@ -19,8 +19,10 @@ import {
 } from '../portfolio-sweeper';
 import {
   formatMusicList,
+  formatMusicMetadata,
   formatMusicNext,
   formatMusicRelease,
+  musicGenerateMetadata,
   musicListReleases,
   musicMark,
   musicNextFree,
@@ -189,6 +191,7 @@ Live tools (paths stay inside the project root; the shell cwd is the project roo
 - music_next_free {"tool":"music_next_free","args":{}}
 - music_next_free {"tool":"music_next_free","args":{"draft":true}}
 - music_mark {"tool":"music_mark","args":{"id":"rel_…","status":"done"}}
+- music_generate_metadata {"tool":"music_generate_metadata","args":{}}
 - mcp_call {"tool":"mcp_call","args":{"server":"local","name":"echo","arguments":{}}}
 
 The user message starts with a compact project tree and, when the goal names a file or symbol, a few excerpts. That is not the whole repo. Secret files are not in the index. Use find_files and search_context before guessing paths.
@@ -200,7 +203,7 @@ run_terminal streams stdout and stderr back as OBSERVE. You cannot approve your 
 ssh_list_hosts shows configured hosts only. ssh_connect opens one of those hosts. The first connection asks the owner to confirm the host key fingerprint. ssh_exec streams remote stdout and stderr and uses the same destructive-command gate as the local terminal. You cannot approve your own remote command, and you cannot connect to a host that is not configured.
 fleet_list reads ~/.jewbot/fleet.json when that file exists, otherwise localhost plus every host in ~/.jewbot/hosts.json. fleet_health pings local Ollama /api/tags and runs curl -s http://127.0.0.1:11434/api/tags on each allowlisted SSH host. It ignores command, approved, and executionId. Destructive remote commands still need the owner gate, and fleet_health does not send them.
 portfolio_list_gates and portfolio_next_free read .jewbot/portfolio-gates.json in the open project, or the bundled checklist when that file is missing. portfolio_next_free returns the next open gate that is not blocked by an owner or a human. portfolio_mark_gate sets one status (open, blocked, or done) in that file only. It ignores command, approved, executionId, deploy, and root. It does not deploy and it does not pause for a human gate.
-music_list_releases, music_next_free, and music_mark use .jewbot/music-release.json in the open project. They do not upload, log in, or pay. An upload, login, or payment request marks the release blocked. draft:true may ask local Ollama for notes. A host argument is ignored. Notes text does not mark a release done.
+music_list_releases, music_next_free, music_mark, and music_generate_metadata use .jewbot/music-release.json in the open project. They do not upload, log in, or pay. An upload, login, or payment request marks the release blocked. draft:true may ask local Ollama for notes. music_generate_metadata reads Suno export filenames and drafts DistroKid titles and release notes on local Ollama. DistroKid login, Spotify login, and payment stay blocked. A host argument is ignored. Notes text does not mark a release done.
 Destructive commands (rm, mv, rename, rm -rf, git push --force, mkfs, dd of=, chmod -R 777 /, and similar) do not run until the owner confirms in the UI. A dry-run line is shown first. If OBSERVE says BLOCKED, the command did not run — do not claim it did.
 ask_owner pauses for a human. Do not claim a tool ran unless you emitted its JSON.
 mcp_call runs a tool on a local stdio server from ~/.jewbot/mcp.json. If that server's allow toggle is off, the process does not start and OBSERVE says BLOCKED.`;
@@ -431,6 +434,8 @@ export class AgentLoop {
           return await this.observeMusicNext(tool, signal);
         case 'music_mark':
           return await this.observeMusicMark(tool, signal);
+        case 'music_generate_metadata':
+          return await this.observeMusicMetadata(tool, signal);
         case 'semantic_search':
           return formatSemanticSearch(
             await semanticSearch(this.deps.files.projectRoot, String(tool.args.query ?? ''), Number(tool.args.k ?? 5)),
@@ -451,7 +456,7 @@ export class AgentLoop {
         case 'ask_owner':
           return String(tool.args.question ?? 'Owner input required');
         default:
-          return `Unknown tool: ${tool.name}. Live tools: get_project_summary, find_files, search_context, list_dir, read_file, write_file, apply_edit, propose_edit, delete_file, rename_file, remote_read, remote_write, run_terminal, ssh_list_hosts, ssh_connect, ssh_exec, ssh_disconnect, fleet_list, fleet_health, portfolio_list_gates, portfolio_next_free, portfolio_mark_gate, music_list_releases, music_next_free, music_mark.`;
+          return `Unknown tool: ${tool.name}. Live tools: get_project_summary, find_files, search_context, list_dir, read_file, write_file, apply_edit, propose_edit, delete_file, rename_file, remote_read, remote_write, run_terminal, ssh_list_hosts, ssh_connect, ssh_exec, ssh_disconnect, fleet_list, fleet_health, portfolio_list_gates, portfolio_next_free, portfolio_mark_gate, music_list_releases, music_next_free, music_mark, music_generate_metadata.`;
       }
     } catch (err) {
       return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
@@ -766,6 +771,20 @@ export class AgentLoop {
         ...musicFlags(tool.args),
       });
       return formatMusicNext(next);
+    } catch (err) {
+      return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  private async observeMusicMetadata(tool: AgentToolCall, signal?: AbortSignal): Promise<string> {
+    try {
+      const generated = await musicGenerateMetadata({
+        storeRoot: this.deps.files.projectRoot,
+        projectRoot: this.deps.files.projectRoot,
+        signal,
+        ...musicFlags(tool.args),
+      });
+      return formatMusicMetadata(generated);
     } catch (err) {
       return `ERROR: ${err instanceof Error ? err.message : String(err)}`;
     }
