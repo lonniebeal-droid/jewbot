@@ -10,6 +10,7 @@
 
 import { assertLocalSpendOnly } from '../safety';
 import type { ModuleHealth } from '../plugin/types';
+import { clearOllamaAutostartFailure, LOCAL_OLLAMA_HOST, ollamaAutostartFailure } from './autostart';
 import { loadOllamaHosts, type OllamaHostEntry } from './hosts';
 import {
   assertOllamaAllowed,
@@ -109,16 +110,31 @@ export async function inspectOllamaHosts(options?: {
   return { model, hosts, selected };
 }
 
+function isDefaultLocalServe(host: string): boolean {
+  try {
+    return normalizeOllamaHost(host) === LOCAL_OLLAMA_HOST;
+  } catch {
+    return false;
+  }
+}
+
 /** Hub health for the Ollama module. Lists every registry host and the pick. */
 export async function hubOllamaHealth(): Promise<ModuleHealth> {
+  const failure = ollamaAutostartFailure();
   try {
     const report = await inspectOllamaHosts();
+    const localUp = report.hosts.some((host) => host.ok && isDefaultLocalServe(host.host));
+    if (localUp) clearOllamaAutostartFailure();
+    if (failure && !localUp) {
+      return { ok: false, detail: `autostart_failed ${formatRouteReport(report)}` };
+    }
     return {
       ok: report.selected !== null,
       detail: formatRouteReport(report),
     };
   } catch (err) {
-    return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, detail: failure ? `autostart_failed ${message}` : message };
   }
 }
 

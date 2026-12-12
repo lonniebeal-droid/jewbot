@@ -242,6 +242,14 @@ contextBridge.exposeInMainWorld('jewbot', {
         detail?: string;
       }>
     >,
+  restartOllama: () =>
+    ipcRenderer.invoke('jewbot:ollamaRestart') as Promise<{
+      ok: boolean;
+      reason?: string;
+      host?: string;
+      models?: string[];
+      modules?: Array<{ id: string; health: 'ok' | 'down'; detail?: string }>;
+    }>,
 });
 
 export {};

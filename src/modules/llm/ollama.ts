@@ -238,12 +238,13 @@ function tokensFromLine(line: string): string | undefined {
   return content ? content : undefined;
 }
 
-export async function listModels(cfg: OllamaConfig = defaultOllamaConfig()): Promise<string[]> {
+export async function listModels(cfg: OllamaConfig = defaultOllamaConfig(), timeoutMs: number = TAGS_TIMEOUT_MS): Promise<string[]> {
   assertOllamaAllowed(cfg);
   const host = normalizeOllamaHost(cfg.host);
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : TAGS_TIMEOUT_MS;
   let res: Response;
   try {
-    res = await getFetch()(`${host}/api/tags`, { signal: AbortSignal.timeout(TAGS_TIMEOUT_MS) });
+    res = await getFetch()(`${host}/api/tags`, { signal: AbortSignal.timeout(timeout) });
   } catch (err) {
     if (isAbortError(err)) throw new Error(`Ollama at ${host} did not respond (tags timeout).`);
     throw new Error(`Cannot reach Ollama at ${host}. Is \`ollama serve\` running?`);
@@ -258,9 +259,10 @@ export async function listModels(cfg: OllamaConfig = defaultOllamaConfig()): Pro
 
 export async function probeOllama(
   cfg: OllamaConfig = defaultOllamaConfig(),
+  timeoutMs?: number,
 ): Promise<{ ok: boolean; models: string[]; error?: string }> {
   try {
-    const models = await listModels(cfg);
+    const models = await listModels(cfg, timeoutMs);
     return { ok: true, models };
   } catch (err) {
     return { ok: false, models: [], error: err instanceof Error ? err.message : String(err) };

@@ -347,8 +347,9 @@ npm test
 | `JEWBOT_TERMINAL_BACKEND` | `child_process` | `child_process` keeps stdout and stderr separate. `pty` uses `node-pty` when that optional module loads |
 | `JEWBOT_SSH_HOSTS` | `~/.jewbot/hosts.json` | Allowlist of SSH hosts. Passwords and key material do not belong in this file |
 | `JEWBOT_SSH_KNOWN_HOSTS` | `~/.jewbot/known_hosts.json` | Fingerprints the owner has confirmed. Jewbot writes this after Trust this key |
-| `JEWBOT_CASCADE_MAX_STEPS` | `8` | Most agent steps one cascade task may take |
-| `JEWBOT_CASCADE_MAX_MS` | `180000` | Wall-time budget for one cascade task, including its acceptance command |
+| `JEWBOT_CASCADE_MAX_STEPS` | `8` | Default agent steps for a cascade task that does not set `max_steps`. A task in `.jewbot/cascade.json` may set `max_steps` (for example 30). |
+| `JEWBOT_CASCADE_MAX_MS` | `180000` | Default wall-time budget in milliseconds. A task may set `max_wall_time_sec` (for example 900). The receipt records which budget was applied. |
+| `JEWBOT_OLLAMA_AUTOSTART` | unset | On boot, before module health checks, Jewbot probes `127.0.0.1:11434` and the host registry. When local Ollama is down, it starts `ollama serve` (log `~/.jewbot/ollama.log`) unless this is `0`. Failure marks the Ollama module down with `autostart_failed` and boot continues. The Modules panel **Restart Ollama** button stops and relaunches serve. |
 
 ## Safety gates
 

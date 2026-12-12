@@ -2,7 +2,9 @@
  * Cascade runner: a local task queue that finishes one task and starts the next.
  *
  * The queue lives in `<project>/.jewbot/cascade.json` (gitignored). Each task is
- * sent through the agent loop. On success, an optional acceptance command runs
+ * sent through the agent loop. Each task may set `max_steps` and `max_wall_time_sec`;
+ * absent fields use the runner default (env, then 8 steps and 180 seconds).
+ * On success, an optional acceptance command runs
  * in the terminal module. A human gate (destructive command, file-edit Accept,
  * SSH host key / secret, ask_owner) is never self-approved: the task is marked
  * blocked, a receipt is written, and the runner moves on to the next pending task.
@@ -39,6 +41,16 @@ export interface CascadeTask {
   updatedAt: string;
   startedAt?: string;
   finishedAt?: string;
+  /**
+   * Optional per-task step cap. Absent tasks use the runner default
+   * (`JEWBOT_CASCADE_MAX_STEPS`, otherwise 8).
+   */
+  max_steps?: number;
+  /**
+   * Optional per-task wall budget in seconds. Absent tasks use the runner
+   * default (`JEWBOT_CASCADE_MAX_MS`, otherwise 180 seconds).
+   */
+  max_wall_time_sec?: number;
 }
 
 export interface CascadeStepSummary {
@@ -58,12 +70,23 @@ export interface CascadeAcceptanceSummary {
   killed: boolean;
 }
 
+export type CascadeBudgetSource = 'per-task override' | 'default';
+
+/** Budget actually applied to one task, written into its receipt. */
+export interface CascadeBudgetRecord {
+  maxSteps: number;
+  maxWallTimeSec: number;
+  stepsSource: CascadeBudgetSource;
+  wallSource: CascadeBudgetSource;
+}
+
 export interface CascadeAgentOutcome {
   status: 'done' | 'blocked' | 'failed';
   reason?: string;
   finalText?: string;
   steps: CascadeStepSummary[];
   acceptance?: CascadeAcceptanceSummary;
+  budget?: CascadeBudgetRecord;
 }
 
 export interface CascadeSnapshot {
@@ -79,6 +102,8 @@ export interface CascadeEnqueueInput {
   title: string;
   prompt: string;
   acceptance?: string;
+  max_steps?: number;
+  max_wall_time_sec?: number;
 }
 
 export interface CascadeDeps {
@@ -103,6 +128,10 @@ export interface CascadeDeps {
 const QUEUE_VERSION = 1;
 const DEFAULT_MAX_STEPS = 8;
 const DEFAULT_MAX_WALL_MS = 3 * 60 * 1000;
+/** Hard ceiling so a per-task override can pass the old 8-step cap (for example 30). */
+const ABSOLUTE_MAX_STEPS = 200;
+const ABSOLUTE_MAX_WALL_MS = 30 * 60 * 1000;
+const ABSOLUTE_MAX_WALL_SEC = ABSOLUTE_MAX_WALL_MS / 1000;
 const MAX_TASKS = 100;
 const MAX_TITLE = 160;
 const MAX_PROMPT = 20_000;
@@ -136,6 +165,8 @@ export class CascadeRunner extends EventEmitter {
   private inflight: AbortController | null = null;
   private abortCause: AbortCause = null;
   private gateReason: string | null = null;
+  /** Budget for the task currently inside runTask. Null when the runner is idle. */
+  private activeBudget: { maxSteps: number; maxWallMs: number; record: CascadeBudgetRecord } | null = null;
 
   constructor(deps: CascadeDeps) {
     super();
@@ -147,8 +178,8 @@ export class CascadeRunner extends EventEmitter {
     this.context = deps.context;
     this.llm = deps.llm;
     this.executeOverride = deps.execute;
-    this.maxSteps = clampInt(deps.maxSteps ?? envInt('JEWBOT_CASCADE_MAX_STEPS', DEFAULT_MAX_STEPS), 1, 24);
-    this.maxWallMs = clampInt(deps.maxWallMs ?? envInt('JEWBOT_CASCADE_MAX_MS', DEFAULT_MAX_WALL_MS), 50, 30 * 60 * 1000);
+    this.maxSteps = clampInt(deps.maxSteps ?? envInt('JEWBOT_CASCADE_MAX_STEPS', DEFAULT_MAX_STEPS), 1, ABSOLUTE_MAX_STEPS);
+    this.maxWallMs = clampInt(deps.maxWallMs ?? envInt('JEWBOT_CASCADE_MAX_MS', DEFAULT_MAX_WALL_MS), 50, ABSOLUTE_MAX_WALL_MS);
     this.load();
   }
 
@@ -198,6 +229,10 @@ export class CascadeRunner extends EventEmitter {
       updatedAt: now,
     };
     if (acceptance) task.acceptance = acceptance;
+    const maxSteps = cleanBudgetSteps(input.max_steps, true);
+    const maxWallSec = cleanBudgetWallSec(input.max_wall_time_sec, true);
+    if (maxSteps !== undefined) task.max_steps = maxSteps;
+    if (maxWallSec !== undefined) task.max_wall_time_sec = maxWallSec;
     this.tasks.push(task);
     this.save();
     this.publish();
@@ -288,10 +323,12 @@ export class CascadeRunner extends EventEmitter {
 
     const ctrl = new AbortController();
     this.inflight = ctrl;
+    const budget = this.budgetFor(task);
+    this.activeBudget = budget;
     const wall = setTimeout(() => {
       if (this.abortCause == null) this.abortCause = 'wall';
       ctrl.abort();
-    }, this.maxWallMs);
+    }, budget.maxWallMs);
 
     let outcome: CascadeAgentOutcome;
     try {
@@ -311,9 +348,11 @@ export class CascadeRunner extends EventEmitter {
     } finally {
       clearTimeout(wall);
       if (this.inflight === ctrl) this.inflight = null;
+      if (this.activeBudget === budget) this.activeBudget = null;
     }
 
     if (this.generation !== gen) return;
+    outcome = { ...outcome, budget: budget.record };
     const finished = new Date().toISOString();
     task.status = outcome.status;
     task.updatedAt = finished;
@@ -341,7 +380,27 @@ export class CascadeRunner extends EventEmitter {
   }
 
   private wallReason(): string {
-    return `Wall time exceeded (${this.maxWallMs}ms).`;
+    const ms = this.activeBudget?.maxWallMs ?? this.maxWallMs;
+    return `Wall time exceeded (${ms}ms).`;
+  }
+
+  /** Per-task fields win. Otherwise the runner default (constructor, env, then 8 / 180s). */
+  private budgetFor(task: CascadeTask): { maxSteps: number; maxWallMs: number; record: CascadeBudgetRecord } {
+    const stepsOverride = task.max_steps;
+    const wallOverride = task.max_wall_time_sec;
+    const maxSteps = stepsOverride !== undefined ? clampInt(stepsOverride, 1, ABSOLUTE_MAX_STEPS) : this.maxSteps;
+    const maxWallMs = wallOverride !== undefined ? clampInt(wallOverride * 1000, 50, ABSOLUTE_MAX_WALL_MS) : this.maxWallMs;
+    const maxWallTimeSec = wallOverride !== undefined ? clampInt(wallOverride, 1, ABSOLUTE_MAX_WALL_SEC) : Math.round(maxWallMs / 1000);
+    return {
+      maxSteps,
+      maxWallMs,
+      record: {
+        maxSteps,
+        maxWallTimeSec,
+        stepsSource: stepsOverride !== undefined ? 'per-task override' : 'default',
+        wallSource: wallOverride !== undefined ? 'per-task override' : 'default',
+      },
+    };
   }
 
   private async executeTask(task: CascadeTask, signal: AbortSignal): Promise<CascadeAgentOutcome> {
@@ -375,7 +434,7 @@ export class CascadeRunner extends EventEmitter {
       ssh: this.ssh,
       context: this.context,
       llm: cfg,
-      maxSteps: this.maxSteps,
+      maxSteps: this.activeBudget?.maxSteps ?? this.maxSteps,
       confirmDestructive: async (req) => {
         this.noteGate(
           `Needs owner confirmation before a destructive command can run (${req.category}). ${req.reason} Command: ${clip(req.command, 300)}`,
@@ -455,7 +514,7 @@ export class CascadeRunner extends EventEmitter {
         cwd: this.projectRoot,
         projectRoot: this.projectRoot,
         signal,
-        timeoutMs: Math.min(30_000, this.maxWallMs),
+        timeoutMs: Math.min(30_000, this.activeBudget?.maxWallMs ?? this.maxWallMs),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -561,6 +620,10 @@ export function renderReceipt(task: CascadeTask, outcome: CascadeAgentOutcome): 
     `- started: ${task.startedAt || ''}`,
     `- finished: ${task.finishedAt || ''}`,
   ];
+  if (outcome.budget) {
+    lines.push(`- max_steps: ${outcome.budget.maxSteps} (${outcome.budget.stepsSource})`);
+    lines.push(`- max_wall_time_sec: ${outcome.budget.maxWallTimeSec} (${outcome.budget.wallSource})`);
+  }
   if (task.reason) lines.push(`- reason: ${task.reason}`);
   lines.push('', '## Prompt', '', fence(task.prompt.trim() || '(empty)'), '', '## What ran', '');
   if (!outcome.steps.length) {
@@ -670,6 +733,10 @@ function parseStoredTask(raw: unknown): CascadeTask | null {
   if (row.receipt === receipt) task.receipt = receipt;
   if (typeof row.startedAt === 'string') task.startedAt = row.startedAt;
   if (typeof row.finishedAt === 'string') task.finishedAt = row.finishedAt;
+  const maxSteps = cleanBudgetSteps(row.max_steps, false);
+  const maxWallSec = cleanBudgetWallSec(row.max_wall_time_sec, false);
+  if (maxSteps !== undefined) task.max_steps = maxSteps;
+  if (maxWallSec !== undefined) task.max_wall_time_sec = maxWallSec;
   if (task.status === 'pending') {
     delete task.startedAt;
     delete task.finishedAt;
@@ -699,6 +766,34 @@ function cleanText(value: unknown, max: number, label: string): string {
   if (!text) throw new Error(`Cascade ${label} is required.`);
   if (text.length > max) throw new Error(`Cascade ${label} is too long.`);
   return text;
+}
+
+function cleanBudgetSteps(value: unknown, strict: boolean): number | undefined {
+  if (value == null) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    if (strict) throw new Error('Cascade max_steps is invalid.');
+    return undefined;
+  }
+  const n = Math.floor(value);
+  if (n < 1) {
+    if (strict) throw new Error('Cascade max_steps is invalid.');
+    return undefined;
+  }
+  return clampInt(n, 1, ABSOLUTE_MAX_STEPS);
+}
+
+function cleanBudgetWallSec(value: unknown, strict: boolean): number | undefined {
+  if (value == null) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    if (strict) throw new Error('Cascade max_wall_time_sec is invalid.');
+    return undefined;
+  }
+  const n = Math.floor(value);
+  if (n < 1) {
+    if (strict) throw new Error('Cascade max_wall_time_sec is invalid.');
+    return undefined;
+  }
+  return clampInt(n, 1, ABSOLUTE_MAX_WALL_SEC);
 }
 
 function cleanAcceptance(value: unknown): string | undefined {

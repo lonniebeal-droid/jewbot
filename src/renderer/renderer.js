@@ -271,6 +271,18 @@ async function refresh() {
   }
 }
 
+async function restartOllamaFromPanel() {
+  const state = document.getElementById('modulesState');
+  if (state) state.textContent = 'restarting ollama…';
+  try {
+    const res = await window.jewbot.restartOllama();
+    if (state && res && res.ok === false && res.reason) state.textContent = res.reason;
+  } catch (err) {
+    if (state) state.textContent = String(err);
+  }
+  await refreshModules();
+}
+
 async function refreshModules() {
   const list = document.getElementById('modulesList');
   const state = document.getElementById('modulesState');
@@ -292,7 +304,7 @@ async function refreshModules() {
       li.className = 'modules-item';
       li.dataset.module = mod.id;
       li.dataset.health = mod.health === 'ok' ? 'ok' : 'down';
-      li.title = mod.description || '';
+      li.title = [mod.description, mod.detail].filter(Boolean).join(' — ');
       const name = document.createElement('span');
       name.textContent = mod.title + ' (' + mod.id + ')';
       const health = document.createElement('span');
@@ -1145,6 +1157,12 @@ if (window.jewbot && window.jewbot.onStreamEvent) {
   document.getElementById('cascadeAdd').onclick = () => {
     void addCascadeTask();
   };
+  const ollamaRestart = document.getElementById('ollamaRestart');
+  if (ollamaRestart && window.jewbot.restartOllama) {
+    ollamaRestart.onclick = () => {
+      void restartOllamaFromPanel();
+    };
+  }
   document.getElementById('aboutOpen').onclick = () => openAbout();
   document.getElementById('aboutClose').onclick = () => closeAbout();
   document.addEventListener('keydown', (event) => {
