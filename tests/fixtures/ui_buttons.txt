@@ -1,0 +1,62 @@
+About
+Open project
+Editor
+Save
+Open remote
+Accept
+Reject
+Chat
+Agent
+Fix tests
+Send
+Stop
+Ollama
+Refresh
+MCP
+Servers
+Docs
+Index folder
+Fetch once
+Background
+Queue
+Accept diff
+Models
+Pull
+Delete
+Save models
+Modules
+Restart Ollama
+Git
+Status
+Diff
+Stage
+Unstage
+Suggest
+Commit
+Switch
+Push
+Reset
+Clean
+Composer
+Add editor buffer
+Apply accepted
+Undo batch
+Cascade
+Start
+Pause
+Add task
+Terminal
+Run
+Kill
+SSH
+Connect
+Disconnect
+About Jewbot
+Close
+Confirm destructive command
+Cancel
+Run anyway
+SSH passphrase
+Continue
+Confirm host key
+Trust this key
