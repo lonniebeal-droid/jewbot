@@ -17,6 +17,7 @@ Tools, local file only:
 | `music_list_releases` | Read the queue. Returns copies. |
 | `music_next_free` | Take the first `pending` release and advance one free step. |
 | `music_mark` | Set `pending`, `blocked`, or `done`, and optional notes. |
+| `music_generate_metadata` | Read Suno export filenames and draft DistroKid titles plus release notes on local Ollama. DistroKid login, Spotify login, and payment stay blocked. |
 
 `music_next_free` moves `tracks` → `notes` when the artist and at least one track title are present. It moves `notes` → `ready` when notes are already written. With `draft: true` and empty notes, it asks local Ollama for a short draft (`assertLocalSpendOnly` and `chatOnce` in `src/modules/llm/ollama.ts`). A model reply is stored as notes. It does not mark the release `done`.
 
@@ -24,7 +25,7 @@ When the free steps are finished, or the caller asks to upload, log in, or pay, 
 
 `health()` is the shared local `/api/tags` ping.
 
-The agent loop exposes the same three names. A `host` argument on those calls is ignored, so the model cannot point a draft at a paid provider. `draft: true` still uses local Ollama only.
+The agent loop exposes the same names, including `music_generate_metadata`. A `host` argument on those calls is ignored, so the model cannot point a draft at a paid provider. `draft: true` and metadata generation still use local Ollama only. DistroKid login, Spotify login, and payment stay blocked.
 
 `addMusicRelease()` appends one pending release. It is a local writer, not a fourth distributor tool.
 
