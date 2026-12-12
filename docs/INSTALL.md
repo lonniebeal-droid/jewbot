@@ -22,8 +22,8 @@ The script checks all of the above, refuses paid settings, installs npm packages
 ~~~bash
 git clone https://github.com/lonniebeal-droid/jewbot.git
 cd jewbot
-./scripts/setup-jewbot.sh --dry-run   # look first, touches nothing
-./scripts/setup-jewbot.sh             # do it for real
+bash scripts/setup-jewbot.sh --dry-run   # look first, touches nothing
+bash scripts/setup-jewbot.sh             # do it for real
 npm start
 ~~~
 

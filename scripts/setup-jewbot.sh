@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Jewbot one-click setup — macOS / Linux / Raspberry Pi (64-bit).
 # $0. Idempotent. Never deletes anything, never uses sudo, never sets JEWBOT_ALLOW_PAID.
-# Usage: ./scripts/setup-jewbot.sh [--dry-run] [--model NAME] [--no-pull] [--with-echo] [--start] [--help]
+# Usage: bash scripts/setup-jewbot.sh [--dry-run] [--model NAME] [--no-pull] [--with-echo] [--start] [--help]
 set -u
 
 DRY_RUN=0

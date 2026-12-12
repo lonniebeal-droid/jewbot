@@ -7,7 +7,7 @@ The main README is the owner's manual — 25K characters of plumbing. This page 
 ## The 3-step version
 
 1. **Set it up (one command):**
-   - Mac / Linux / Pi: `./scripts/setup-jewbot.sh`
+   - Mac / Linux / Pi: `bash scripts/setup-jewbot.sh`
    - Windows / the Dell: `powershell -ExecutionPolicy Bypass -File .\scripts\setup-jewbot.ps1`
    - Scared? Add `--dry-run` (or `-DryRun`) first. It shows you every move and touches nothing.
 2. **Turn it on:** `npm start` — the Jewbot window pops up.
