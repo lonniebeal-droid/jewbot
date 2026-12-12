@@ -6,7 +6,6 @@
  * are refused before a socket opens. This file does not publish a listing.
  */
 
-import { assertLocalSpendOnly } from '../safety';
 import {
   assertOllamaAllowed,
   chatOnce,
@@ -20,6 +19,9 @@ import {
   probeOllama,
 } from '../llm/ollama';
 import type { ModuleHealth } from '../plugin/types';
+import { resolveModuleStore, writeModuleReceipt } from '../receipts';
+import { assertLocalSpendOnly } from '../safety';
+import { stageListingDraft } from './plan';
 
 export const TWINRENT_HOST = 'http://127.0.0.1:11434';
 
@@ -31,9 +33,15 @@ const DRAFT_SYSTEM = [
   'Do not ask for passwords or keystrokes.',
 ].join(' ');
 
+export interface TwinrentDraftOptions extends ChatStreamOptions {
+  /** Directory that contains `.jewbot/`. Defaults to JEWBOT_PROJECT_ROOT or the process cwd. */
+  storeRoot?: string;
+}
+
 export interface TwinrentDraft {
   module: 'twinrent';
   spend: 'local-only';
+  spendAmount: '$0';
   tool: 'twinrent_draft';
   host: string;
   model: string;
@@ -41,7 +49,12 @@ export interface TwinrentDraft {
   published: false;
   /** True when the facts asked for secrets, keystrokes, or tenant contacts. */
   refused: boolean;
+  status: 'staged' | 'refused';
   answer: string;
+  receipt: string;
+  receiptId: string;
+  /** Set when the note was stored on the local plan. */
+  planPath: string | null;
 }
 
 /**
@@ -112,22 +125,36 @@ export async function twinrentHealth(partial?: Partial<OllamaConfig>): Promise<M
 export async function twinrentDraft(
   facts: string,
   partial?: Partial<OllamaConfig>,
-  options?: ChatStreamOptions,
+  options?: TwinrentDraftOptions,
 ): Promise<TwinrentDraft> {
   const text = facts.trim();
   if (!text) throw new Error('twinrent_draft needs unit facts.');
   if (text.length > 2_000) throw new Error('twinrent_draft facts are too long.');
   const cfg = assertTwinrentLocal(partial);
+  const store = resolveModuleStore(options?.storeRoot);
   if (isSensitiveListingFacts(text)) {
+    const receipt = writeModuleReceipt(store, {
+      module: 'twinrent',
+      status: 'refused',
+      fields: {
+        task: 'twinrent_draft',
+        detail: 'Facts were refused. Nothing was staged and nothing was published.',
+      },
+    });
     return {
       module: 'twinrent',
       spend: 'local-only',
+      spendAmount: '$0',
       tool: 'twinrent_draft',
       host: cfg.host,
       model: cfg.model,
       published: false,
       refused: true,
+      status: 'refused',
       answer: 'TwinRent does not collect credentials, keystrokes, or tenant contacts. Rephrase the unit facts without them.',
+      receipt: receipt.path,
+      receiptId: receipt.id,
+      planPath: null,
     };
   }
   const messages: ChatMessage[] = [
@@ -135,14 +162,29 @@ export async function twinrentDraft(
     { role: 'user', content: text },
   ];
   const answer = (await chatOnce(messages, cfg, options)).trim();
+  const staged = stageListingDraft(store, text, answer);
+  const receipt = writeModuleReceipt(store, {
+    module: 'twinrent',
+    status: 'staged',
+    fields: {
+      task: 'twinrent_draft',
+      detail: 'Staged a listing note on the local plan. Publish stays a human gate.',
+      plan: '.jewbot/twinrent-plan.json',
+    },
+  });
   return {
     module: 'twinrent',
     spend: 'local-only',
+    spendAmount: '$0',
     tool: 'twinrent_draft',
     host: cfg.host,
     model: cfg.model,
     published: false,
     refused: false,
+    status: 'staged',
     answer,
+    receipt: receipt.path,
+    receiptId: receipt.id,
+    planPath: staged.path,
   };
 }

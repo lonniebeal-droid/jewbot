@@ -9,6 +9,23 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 - A cascade task may set `max_steps` and `max_wall_time_sec` in `.jewbot/cascade.json`. Absent fields keep the env defaults (`JEWBOT_CASCADE_MAX_STEPS` 8, `JEWBOT_CASCADE_MAX_MS` 180000). The receipt names the budget and whether it was a per-task override or the default.
 - On boot, before module health checks, Jewbot probes local Ollama and the host registry. When `127.0.0.1:11434` is down and `JEWBOT_OLLAMA_AUTOSTART` is not `0`, it starts `ollama serve` in the background (`~/.jewbot/ollama.log`) and polls `/api/tags` until 30 seconds have elapsed. Each probe is limited to the time still left in that budget. Success logs `OLLAMA_AUTOSTART_OK`. Failure marks the Ollama module down with `autostart_failed` and does not block boot. **Restart Ollama** stops the listener on Linux, macOS, and Windows, and reports failure if the port stays busy instead of treating the old server as a new start.
 
+### Music release metadata
+
+- `music_generate_metadata` reads Suno export filenames from the open project, drafts DistroKid track titles and release notes on local Ollama, and writes `.jewbot/music-release.json`.
+- DistroKid login, Spotify login, and payment stay blocked human gates. Every run writes `.jewbot/receipts/<id>.md` with `spend: $0`.
+- Suno export filenames are collected before unrelated audio can fill the scan.
+
+### TwinRent publish prep
+
+- `twinrent_mark` advances title, description, photos, and price on `.jewbot/twinrent-plan.json`. Publish stays blocked and cannot be marked done.
+- `twinrent_draft` still uses local Ollama after `assertLocalSpendOnly` and now stores the staged note on that plan. Every draft and mark writes `.jewbot/receipts/<id>.md` with `spend: $0`.
+
+### Echo worker
+
+- `echo_task` still answers on local Ollama after `assertLocalSpendOnly`, then enqueues a follow-up on `.jewbot/cascade.json`. The runner is not started and human gates are not approved.
+- Every Echo run writes `.jewbot/receipts/<id>.md` with the timestamp, module, receipt id, follow-up task id, status, and `spend: $0`. A credential or keystroke task writes a refused receipt that does not store the task text, and does not enqueue.
+- A follow-up is appended on the cascade runner already open for that project. A `running` task on disk stays running.
+
 ### Desktop agent flow
 
 - SSH sessions for a saved device dial `tailscale_ip` when that field is set. `remote_read` and `remote_write` use the open SFTP session, and a remote write still waits for Accept.

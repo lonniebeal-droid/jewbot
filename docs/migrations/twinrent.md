@@ -6,7 +6,7 @@ Former role: a cloud agent for rental listings and tenant messages.
 
 `src/modules/twinrent` is a local planner. Version 0.2.0 replaces the stub.
 
-The checklist is unit facts, a listing-note draft, an owner review, and a publish step that stays blocked. `twinrent_list`, `twinrent_next`, and `twinrent_mark` use `.jewbot/twinrent-plan.json` in the open project. That file stores step ids and statuses only.
+The checklist is unit facts, a listing-note draft, an owner review, a publish-prep list (`title`, `description`, `photos`, `price`), and a publish step that stays blocked. `twinrent_list`, `twinrent_next`, and `twinrent_mark` use `.jewbot/twinrent-plan.json` in the open project. Step rows store ids and statuses. The staged draft stores the public title, description, photo filenames, and price. `twinrent_mark` cannot mark `publish` done. Every draft and mark writes `.jewbot/receipts/<id>.md` with `spend: $0`.
 
 `health()` pings `GET /api/tags` after `assertLocalSpendOnly`. `twinrent_draft` sends unit facts through `chatOnce` in `src/modules/llm/ollama.ts` after the same gate. The default host is `http://127.0.0.1:11434`. A non-local host is refused even when `JEWBOT_ALLOW_PAID=1`.
 

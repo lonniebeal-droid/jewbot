@@ -6,7 +6,7 @@
  */
 
 import type { JewbotModule } from '../plugin/types';
-import { listSteps, markStep, nextFreeStep } from './plan';
+import { advancePublishPrep, listSteps, markStep, nextFreeStep } from './plan';
 import { twinrentDraft, twinrentHealth } from './local';
 
 export type { StepStatus, TwinrentStep, TwinrentStepId } from './checklist';
@@ -20,8 +20,8 @@ export {
   twinrentDraft,
   twinrentHealth,
 } from './local';
-export type { MarkStepResult, PlanSource } from './plan';
-export { listSteps, markStep, nextFreeStep, planFilePath, resolveTwinrentRoot } from './plan';
+export type { MarkStepResult, PlanSource, PublishPrepInput } from './plan';
+export { advancePublishPrep, listSteps, markStep, nextFreeStep, planFilePath, resolveTwinrentRoot, stageListingDraft } from './plan';
 
 export const jewbotModule: JewbotModule = {
   id: 'twinrent',
@@ -41,7 +41,8 @@ export const jewbotModule: JewbotModule = {
     },
     {
       name: 'twinrent_mark',
-      description: 'Set one local step to open, blocked, or done. Publish cannot be marked done.',
+      description:
+        'Advance the local publish-prep checklist (title, description, photos, price) in .jewbot/twinrent-plan.json. Publish stays a human gate and cannot be marked done.',
     },
     {
       name: 'twinrent_draft',
@@ -58,5 +59,6 @@ export const twinrentTools = {
   list: listSteps,
   next: nextFreeStep,
   mark: markStep,
+  advance: advancePublishPrep,
   draft: twinrentDraft,
 };
