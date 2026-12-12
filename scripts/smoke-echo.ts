@@ -138,6 +138,7 @@ async function testTaskUsesTinyllama() {
   const savedModel = process.env.JEWBOT_MODEL;
   delete process.env.OLLAMA_HOST;
   process.env.JEWBOT_MODEL = 'qwen2.5-coder:7b';
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jewbot-echo-tinyllama-'));
   const calls: string[] = [];
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -150,7 +151,7 @@ async function testTaskUsesTinyllama() {
     return new Response(ndjson('Local reply from tinyllama.'), { status: 200 });
   };
   try {
-    const reply = await echoTask('Summarize the README in one sentence.');
+    const reply = await echoTask('Summarize the README in one sentence.', undefined, { storeRoot: root });
     expect(reply.refused === false, 'summary is not refused');
     expect(reply.model === ECHO_MODEL, `result model ${reply.model}`);
     expect(reply.host === ECHO_HOST, `result host ${reply.host}`);
@@ -159,6 +160,7 @@ async function testTaskUsesTinyllama() {
     expect(calls.length === 1, `chat calls ${calls.join(',')}`);
   } finally {
     globalThis.fetch = original;
+    fs.rmSync(root, { recursive: true, force: true });
     if (savedHost === undefined) delete process.env.OLLAMA_HOST;
     else process.env.OLLAMA_HOST = savedHost;
     if (savedModel === undefined) delete process.env.JEWBOT_MODEL;
@@ -350,13 +352,15 @@ function testEnqueueKeepsRunningTask() {
       path.join(root, '.jewbot', 'cascade.json'),
       JSON.stringify({ version: 1, tasks: [running] }, null, 2),
     );
-    const follow = enqueueCascadeTask(root, { title: 'Echo follow-up', prompt: 'next local step' });
+    const follow = enqueueCascadeTask(root, { title: 'Echo follow-up', prompt: 'next local step', max_steps: 1, max_wall_time_sec: 2 });
     const queue = JSON.parse(fs.readFileSync(path.join(root, '.jewbot', 'cascade.json'), 'utf8')) as {
-      tasks: Array<{ id: string; status: string }>;
+      tasks: Array<{ id: string; status: string; max_steps?: number; max_wall_time_sec?: number }>;
     };
     expect(queue.tasks.length === 2, `tasks ${queue.tasks.length}`);
     expect(queue.tasks[0].id === runningId && queue.tasks[0].status === 'running', 'running task was not reset');
     expect(queue.tasks[1].id === follow.id && queue.tasks[1].status === 'pending', 'follow-up appended');
+    expect(queue.tasks[1].max_steps === 1, 'file enqueue preserves max_steps');
+    expect(queue.tasks[1].max_wall_time_sec === 2, 'file enqueue preserves max_wall_time_sec');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
