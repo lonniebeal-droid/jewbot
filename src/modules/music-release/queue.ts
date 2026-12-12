@@ -52,9 +52,53 @@ export interface MusicRelease {
   updatedAt: string;
 }
 
+export const MUSIC_METADATA_GATE_IDS = ['distrokid-login', 'spotify-login', 'payment'] as const;
+
+export type MusicMetadataGateId = (typeof MUSIC_METADATA_GATE_IDS)[number];
+
+export interface MusicHumanGate {
+  id: MusicMetadataGateId;
+  status: 'blocked';
+  reason: string;
+}
+
+export const MUSIC_METADATA_GATES: readonly MusicHumanGate[] = [
+  {
+    id: 'distrokid-login',
+    status: 'blocked',
+    reason: 'Human gate: DistroKid login stays with the owner. This module does not log in and does not spend.',
+  },
+  {
+    id: 'spotify-login',
+    status: 'blocked',
+    reason: 'Human gate: Spotify login stays with the owner. This module does not log in and does not spend.',
+  },
+  {
+    id: 'payment',
+    status: 'blocked',
+    reason: 'Human gate: payment stays with the owner. This module does not pay and does not spend.',
+  },
+];
+
+export interface MusicMetadataTrack {
+  file: string;
+  title: string;
+}
+
+/** Local DistroKid titles and notes. Login and payment stay blocked. */
+export interface MusicGeneratedMetadata {
+  generatedAt: string;
+  spend: '$0';
+  sourceFiles: string[];
+  tracks: MusicMetadataTrack[];
+  releaseNotes: string;
+  humanGates: MusicHumanGate[];
+}
+
 export interface MusicQueueFile {
   version: number;
   releases: MusicRelease[];
+  metadata?: MusicGeneratedMetadata;
 }
 
 export interface MusicStoreOptions {
@@ -115,7 +159,7 @@ export function parseMusicQueue(raw: unknown): MusicQueueFile {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Music release queue must be a JSON object.');
   }
-  const body = raw as { version?: unknown; releases?: unknown };
+  const body = raw as { version?: unknown; releases?: unknown; metadata?: unknown };
   if (body.version !== QUEUE_VERSION) {
     throw new Error('Music release queue version is not supported.');
   }
@@ -125,10 +169,26 @@ export function parseMusicQueue(raw: unknown): MusicQueueFile {
   if (body.releases.length > MAX_RELEASES) {
     throw new Error(`Music release queue has more than ${MAX_RELEASES} releases.`);
   }
-  return {
+  const parsed: MusicQueueFile = {
     version: QUEUE_VERSION,
     releases: body.releases.map((row, index) => parseRelease(row, index)),
   };
+  if (body.metadata !== undefined) parsed.metadata = parseMetadata(body.metadata);
+  return parsed;
+}
+
+/** Store generated titles and notes. Human gates are forced blocked. Existing releases stay. */
+export function saveGeneratedMetadata(storeRoot: string, metadata: MusicGeneratedMetadata): MusicGeneratedMetadata {
+  const checked = parseMetadata(metadata);
+  const root = path.resolve(storeRoot);
+  const queue = loadMusicQueue(root);
+  queue.metadata = checked;
+  writeQueue(root, queue);
+  return clone(checked);
+}
+
+export function blockedMetadataGates(): MusicHumanGate[] {
+  return MUSIC_METADATA_GATES.map((gate) => ({ id: gate.id, status: 'blocked', reason: gate.reason }));
 }
 
 export function musicListReleases(options: MusicStoreOptions = {}): MusicRelease[] {
@@ -246,7 +306,9 @@ function writeQueue(storeRoot: string, queue: MusicQueueFile): void {
   const file = queuePath(storeRoot);
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const body = JSON.stringify({ version: QUEUE_VERSION, releases: queue.releases }, null, 2) + '\n';
+  const payload: MusicQueueFile = { version: QUEUE_VERSION, releases: queue.releases };
+  if (queue.metadata) payload.metadata = queue.metadata;
+  const body = JSON.stringify(payload, null, 2) + '\n';
   const tmp = path.join(dir, `.music-release.${process.pid}.tmp`);
   fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmp, file);
@@ -300,6 +362,87 @@ function materializeInsideSync(rootReal: string, abs: string): string {
 
 function rootOf(options: MusicStoreOptions): string {
   return path.resolve(options.storeRoot || process.cwd());
+}
+
+function parseMetadata(raw: unknown): MusicGeneratedMetadata {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Music release metadata is not an object. It was left untouched.');
+  }
+  const body = raw as Record<string, unknown>;
+  if (body.spend !== '$0') throw new Error('Music release metadata spend is not $0. It was left untouched.');
+  if (typeof body.generatedAt !== 'string' || !body.generatedAt.trim()) {
+    throw new Error('Music release metadata needs generatedAt. It was left untouched.');
+  }
+  if (typeof body.releaseNotes !== 'string') {
+    throw new Error('Music release metadata needs release notes. It was left untouched.');
+  }
+  if (body.releaseNotes.length > MAX_NOTES) {
+    throw new Error('Music release metadata notes are too long. It was left untouched.');
+  }
+  if (!Array.isArray(body.sourceFiles) || !Array.isArray(body.tracks)) {
+    throw new Error('Music release metadata needs source files and tracks. It was left untouched.');
+  }
+  if (body.sourceFiles.length > MAX_TRACKS || body.tracks.length > MAX_TRACKS) {
+    throw new Error('Music release metadata has too many tracks. It was left untouched.');
+  }
+  const sourceFiles = body.sourceFiles.map((file, index) => cleanRelativeFile(file, index));
+  const tracks = body.tracks.map((item, index) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`Music metadata track ${index + 1} is not an object. It was left untouched.`);
+    }
+    const row = item as { file?: unknown; title?: unknown };
+    return {
+      file: cleanRelativeFile(row.file, index),
+      title: cleanLine(row.title, MAX_TITLE, `metadata track ${index + 1} title`),
+    };
+  });
+  return {
+    generatedAt: body.generatedAt,
+    spend: '$0',
+    sourceFiles,
+    tracks,
+    releaseNotes: body.releaseNotes,
+    humanGates: parseMetadataGates(body.humanGates),
+  };
+}
+
+function parseMetadataGates(raw: unknown): MusicHumanGate[] {
+  if (!Array.isArray(raw)) throw new Error('Music release metadata gates are missing. It was left untouched.');
+  const byId = new Map<MusicMetadataGateId, MusicHumanGate>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('Music release metadata gate is not an object. It was left untouched.');
+    }
+    const row = entry as { id?: unknown; status?: unknown; reason?: unknown };
+    if (typeof row.id !== 'string' || !MUSIC_METADATA_GATE_IDS.includes(row.id as MusicMetadataGateId)) {
+      throw new Error('Music release metadata gate is unknown. It was left untouched.');
+    }
+    if (row.status !== 'blocked') {
+      throw new Error('Music release metadata gate is not blocked. It was left untouched.');
+    }
+    if (typeof row.reason !== 'string' || !row.reason.trim()) {
+      throw new Error('Music release metadata gate needs a reason. It was left untouched.');
+    }
+    byId.set(row.id as MusicMetadataGateId, {
+      id: row.id as MusicMetadataGateId,
+      status: 'blocked',
+      reason: cleanReason(row.reason),
+    });
+  }
+  return MUSIC_METADATA_GATE_IDS.map((id) => {
+    const gate = byId.get(id);
+    if (!gate) throw new Error(`Music release metadata is missing the ${id} gate. It was left untouched.`);
+    return gate;
+  });
+}
+
+function cleanRelativeFile(value: unknown, index: number): string {
+  if (typeof value !== 'string') throw new Error(`Music metadata file ${index + 1} is missing. It was left untouched.`);
+  const file = value.trim().replace(/\\/g, '/');
+  if (!file || file.length > MAX_TITLE || file.startsWith('/') || file.split('/').includes('..')) {
+    throw new Error(`Music metadata file ${index + 1} escapes the project. It was left untouched.`);
+  }
+  return file;
 }
 
 function parseRelease(raw: unknown, index: number): MusicRelease {
