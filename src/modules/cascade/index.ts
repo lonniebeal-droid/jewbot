@@ -167,6 +167,7 @@ export class CascadeRunner extends EventEmitter {
   private gateReason: string | null = null;
   /** Budget for the task currently inside runTask. Null when the runner is idle. */
   private activeBudget: { maxSteps: number; maxWallMs: number; record: CascadeBudgetRecord } | null = null;
+  private registeredKeys: string[] = [];
 
   constructor(deps: CascadeDeps) {
     super();
