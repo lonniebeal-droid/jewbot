@@ -15,6 +15,8 @@ import {
   draftReleaseNotes,
   jewbotModule,
   MUSIC_HUMAN_GATE_REASON,
+  listSunoExports,
+  musicGenerateMetadata,
   musicListReleases,
   musicMark,
   musicNextFree,
@@ -78,7 +80,10 @@ function testModuleShape() {
   expect(!jewbotModule.capabilities.includes('stub'), 'no longer a stub');
   expect(jewbotModule.capabilities.includes('local-only'), 'local-only capability');
   const names = (jewbotModule.tools || []).map((tool) => tool.name);
-  expect(names.join() === 'music_list_releases,music_next_free,music_mark', `tools ${names.join()}`);
+  expect(
+    names.join() === 'music_list_releases,music_next_free,music_mark,music_generate_metadata',
+    `tools ${names.join()}`,
+  );
   expect(typeof jewbotModule.health === 'function', 'health is a function');
   expect(modules.musicRelease.jewbotModule === jewbotModule, 'namespace exports the module');
   expect(typeof modules.musicRelease.musicNextFree === 'function', 'namespace exports musicNextFree');
@@ -87,6 +92,9 @@ function testModuleShape() {
   const draft = fs.readFileSync(path.join(__dirname, '../src/modules/music-release/draft.ts'), 'utf8');
   expect(draft.includes('assertLocalSpendOnly'), 'draft calls assertLocalSpendOnly');
   expect(draft.includes('chatOnce'), 'draft calls chatOnce');
+  const meta = fs.readFileSync(path.join(__dirname, '../src/modules/music-release/metadata.ts'), 'utf8');
+  const gen = meta.slice(meta.indexOf('export async function musicGenerateMetadata'));
+  expect(gen.indexOf('assertMusicDraftLocal') >= 0 && gen.indexOf('assertMusicDraftLocal') < gen.indexOf('chatOnce'), 'metadata asserts before chatOnce');
   const gitignore = fs.readFileSync(path.join(__dirname, '../.gitignore'), 'utf8');
   expect(gitignore.includes('.jewbot/'), '.jewbot is gitignored');
 }
@@ -403,7 +411,13 @@ async function testAgentTools() {
   };
   try {
     const names = (agentModule.tools || []).map((tool) => tool.name);
-    expect(names.includes('music_list_releases') && names.includes('music_next_free') && names.includes('music_mark'), names.join());
+    expect(
+      names.includes('music_list_releases') &&
+        names.includes('music_next_free') &&
+        names.includes('music_mark') &&
+        names.includes('music_generate_metadata'),
+      names.join(),
+    );
     const agent = new AgentLoop({
       files: new FileWorkspace(root),
       terminal: new TerminalSession(),
@@ -475,6 +489,156 @@ async function testReleaseDoneGate() {
   }
 }
 
+async function testGenerateMetadata() {
+  const root = tempStore();
+  fs.mkdirSync(path.join(root, 'suno'));
+  fs.writeFileSync(path.join(root, 'suno', 'night-drive.mp3'), 'not-audio');
+  fs.writeFileSync(path.join(root, 'suno', 'southbound.wav'), 'not-audio');
+  fs.writeFileSync(path.join(root, 'other.mp3'), 'not-audio');
+  const original = globalThis.fetch;
+  let chats = 0;
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    chats += 1;
+    expect(url === 'http://127.0.0.1:11434/api/chat', `metadata chat url ${url}`);
+    const body = String(init?.body ?? '');
+    expect(body.includes('night-drive.mp3') && body.includes('southbound.wav'), 'prompt names the Suno exports');
+    expect(!body.includes('other.mp3'), 'a non-Suno audio file is not drafted when Suno exports exist');
+    expect(/do not claim/i.test(body), 'prompt forbids claiming an upload');
+    return new Response(
+      ndjson(
+        JSON.stringify({
+          titles: ['Night Drive', 'Southbound'],
+          releaseNotes: 'Two songs for the week. Nothing was uploaded or paid.',
+        }),
+      ),
+      { status: 200 },
+    );
+  };
+  try {
+    const drafted = await musicGenerateMetadata({ storeRoot: root, projectRoot: root });
+    expect(drafted.status === 'drafted' && drafted.humanGate === true, `drafted (${drafted.status})`);
+    expect(drafted.spend === '$0', 'metadata spend is $0');
+    expect(drafted.tracks.map((track) => track.title).join() === 'Night Drive,Southbound', 'titles');
+    expect(drafted.tracks.map((track) => track.file).join() === 'suno/night-drive.mp3,suno/southbound.wav', 'files');
+    expect(drafted.releaseNotes.includes('Two songs'), drafted.releaseNotes);
+    expect(drafted.gates.map((gate) => `${gate.id}:${gate.status}`).join() === 'distrokid-login:blocked,spotify-login:blocked,payment:blocked', 'gates stay blocked');
+    const onDisk = readQueue(root) as {
+      metadata?: {
+        spend?: string;
+        releaseNotes?: string;
+        tracks?: Array<{ title?: string }>;
+        humanGates?: Array<{ id?: string; status?: string }>;
+      };
+    };
+    expect(onDisk.metadata?.spend === '$0', 'file spend');
+    expect(onDisk.metadata?.tracks?.[0]?.title === 'Night Drive', 'file title');
+    expect(onDisk.metadata?.releaseNotes?.includes('Two songs'), 'file notes');
+    expect(onDisk.metadata?.humanGates?.every((gate) => gate.status === 'blocked'), 'file gates blocked');
+    const receipt = fs.readFileSync(path.join(root, drafted.receipt), 'utf8');
+    expect(receipt.includes('timestamp:') && receipt.includes('module: music-release'), 'receipt header');
+    expect(receipt.includes(`id: ${drafted.receiptId}`), 'receipt id');
+    expect(receipt.includes('status: drafted') && receipt.includes('spend: $0'), 'receipt status and spend');
+    expect(receipt.includes('distrokidLogin: blocked') && receipt.includes('spotifyLogin: blocked') && receipt.includes('payment: blocked'), 'receipt gates');
+    expect(chats === 1, `metadata chats ${chats}`);
+
+    const viaTool = await runMusicTool('music_generate_metadata', {}, { storeRoot: root });
+    expect((viaTool as { tool?: string }).tool === 'music_generate_metadata', 'tool surface runs the generator');
+    expect(chats === 2, 'tool path still uses local ollama');
+
+    chats = 0;
+    const blocked = await musicGenerateMetadata({
+      storeRoot: root,
+      projectRoot: root,
+      pay: true,
+      login: true,
+      intent: 'DistroKid login and Spotify login',
+    });
+    expect(blocked.status === 'blocked' && blocked.humanGate === true, 'login and payment stay blocked');
+    expect(blocked.gates.every((gate) => gate.status === 'blocked'), 'blocked run cannot open a gate');
+    expect(blocked.spend === '$0', 'blocked spend is $0');
+    expect(chats === 0, 'a human gate does not call ollama');
+    const kept = readQueue(root) as { metadata?: { tracks?: Array<{ title?: string }>; humanGates?: Array<{ status?: string }> } };
+    expect(kept.metadata?.tracks?.[0]?.title === 'Night Drive', 'gate request keeps the draft');
+    expect(kept.metadata?.humanGates?.every((gate) => gate.status === 'blocked'), 'gate request cannot mark a gate done');
+    const blockedReceipt = fs.readFileSync(path.join(root, blocked.receipt), 'utf8');
+    expect(blockedReceipt.includes('status: blocked') && blockedReceipt.includes('spend: $0'), 'blocked receipt');
+
+    chats = 0;
+    const savedPaid = process.env.JEWBOT_ALLOW_PAID;
+    process.env.JEWBOT_ALLOW_PAID = '1';
+    await expectThrow(
+      () =>
+        musicGenerateMetadata({
+          storeRoot: root,
+          projectRoot: root,
+          config: { host: 'https://api.x.ai', model: 'paid', allowPaidApis: true },
+        }),
+      /Paid\/cloud|Refusing/i,
+      'metadata refuses a paid host',
+    );
+    expect(chats === 0, 'paid metadata host fetched');
+    if (savedPaid === undefined) delete process.env.JEWBOT_ALLOW_PAID;
+    else process.env.JEWBOT_ALLOW_PAID = savedPaid;
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+async function testMetadataAgentTool() {
+  const original = globalThis.fetch;
+  const root = tempStore();
+  fs.mkdirSync(path.join(root, 'suno'));
+  fs.writeFileSync(path.join(root, 'suno', 'hold-the-gate.mp3'), 'not-audio');
+  let step = 0;
+  const script = [
+    JSON.stringify({ tool: 'music_generate_metadata', args: { pay: true, login: true, intent: 'spotify login' } }),
+    'FINAL: still gated',
+  ];
+  globalThis.fetch = async (input: RequestInfo | URL) => {
+    const url = String(input);
+    expect(url === 'http://127.0.0.1:11434/api/chat', `agent metadata url ${url}`);
+    const content = script[Math.min(step, script.length - 1)];
+    step += 1;
+    return new Response(ndjson(content), { status: 200 });
+  };
+  try {
+    const agent = new AgentLoop({
+      files: new FileWorkspace(root),
+      terminal: new TerminalSession(),
+      ssh: new SshManager({ autoload: false }),
+      context: new ContextIndexer(root),
+      llm: { host: 'http://127.0.0.1:11434', model: 'test-model', allowPaidApis: false },
+      maxSteps: 4,
+    });
+    let observations = '';
+    for await (const ev of agent.runStream('draft the suno titles')) {
+      if (ev.type === 'done') observations = ev.result.steps.map((item) => item.observation || '').join('\n');
+    }
+    expect(observations.includes('humanGate'), observations);
+    expect(/distrokid-login=blocked/.test(observations) && /payment=blocked/.test(observations), observations);
+    expect(step === 2, `agent steps ${step}`);
+    const onDisk = readQueue(root) as { metadata?: { humanGates?: Array<{ status?: string }>; tracks?: unknown[] } };
+    expect(onDisk.metadata?.humanGates?.every((gate) => gate.status === 'blocked'), 'agent cannot open a gate');
+    expect((onDisk.metadata?.tracks || []).length === 0, 'a pay request does not draft titles');
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+function testSunoScanPrefersExports() {
+  const root = tempStore();
+  const archive = path.join(root, 'aaa-archive');
+  fs.mkdirSync(archive);
+  for (let i = 0; i < 200; i += 1) {
+    fs.writeFileSync(path.join(archive, `clip-${i}.mp3`), 'x');
+  }
+  fs.mkdirSync(path.join(root, 'suno'));
+  fs.writeFileSync(path.join(root, 'suno', 'real-export.mp3'), 'x');
+  const files = listSunoExports(root);
+  expect(files.length === 1 && files[0] === 'suno/real-export.mp3', `suno files ${files.join(',')}`);
+}
+
 function testSourcesStayLocal() {
   const dir = path.join(__dirname, '../src/modules/music-release');
   const banned = ['distrokid.com', 'spotify.com', 'api.spotify.com', 'openai.com', 'api.x.ai', 'stripe.com'];
@@ -490,6 +654,7 @@ function testSourcesStayLocal() {
 async function main() {
   testModuleShape();
   testExampleFile();
+  testSunoScanPrefersExports();
   testSourcesStayLocal();
   testQueueRoundTrip();
   await testFreeStepsThenGate();
@@ -500,6 +665,8 @@ async function main() {
   await testHealthPing();
   await testAgentTools();
   await testReleaseDoneGate();
+  await testGenerateMetadata();
+  await testMetadataAgentTool();
   console.log('smoke-music: PASS');
 }
 
