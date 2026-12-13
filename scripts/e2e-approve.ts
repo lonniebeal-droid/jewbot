@@ -28,9 +28,9 @@ function sha(text: string): string {
 function ndjson(content: string): string {
   return (
     JSON.stringify({ message: { role: 'assistant', content }, done: false }) +
-    '\\n' +
+    '\n' +
     JSON.stringify({ message: { role: 'assistant', content: '' }, done: true }) +
-    '\\n'
+    '\n'
   );
 }
 
