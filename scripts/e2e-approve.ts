@@ -1,7 +1,6 @@
 /**
- * Real Ollama approval demo. The model edits a fixture, the diff is shown,
- * a rejection leaves the file, a later acceptance writes it, and the session
- * file reloads with the history intact.
+ * Deterministic approval-gate integration. Tool responses are scripted so the
+ * rejection/acceptance path is stable; e2e-ollama separately exercises the real model.
  */
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -15,7 +14,7 @@ import { defaultSshManager } from '../src/modules/ssh';
 import { defaultTerminal } from '../src/modules/terminal';
 
 const HOST = 'http://127.0.0.1:11434';
-const CHAT_MODEL = process.env.JEWBOT_MODEL || 'qwen2.5-coder:3b';
+const CHAT_MODEL = 'approval-test-model';
 const ARTIFACTS = path.resolve(process.env.JEWBOT_ARTIFACTS || 'e2e-artifacts');
 
 function expect(cond: boolean, msg: string) {
@@ -24,6 +23,15 @@ function expect(cond: boolean, msg: string) {
 
 function sha(text: string): string {
   return createHash('sha256').update(text).digest('hex');
+}
+
+function ndjson(content: string): string {
+  return (
+    JSON.stringify({ message: { role: 'assistant', content }, done: false }) +
+    '\\n' +
+    JSON.stringify({ message: { role: 'assistant', content: '' }, done: true }) +
+    '\\n'
+  );
 }
 
 async function main() {
@@ -110,6 +118,22 @@ async function main() {
     if (!accept) expect(saved.pending?.unifiedDiff === diff, 'reloaded pending diff differs');
   };
 
+  const originalFetch = globalThis.fetch;
+  const scriptedReplies = [false, true].flatMap(() => [
+    '{"tool":"read_file","args":{"path":"fixture.txt"}}',
+    `{"tool":"write_file","args":{"path":"fixture.txt","content":${JSON.stringify(afterText)}}}`,
+    'FINAL: done',
+  ]);
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.endsWith('/api/chat')) {
+      const content = scriptedReplies.shift();
+      if (content === undefined) throw new Error('approval test exhausted scripted model replies');
+      return new Response(ndjson(content), { headers: { 'Content-Type': 'application/x-ndjson' } });
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
   try {
     await run(false);
     rejectedHash = sha(await fs.readFile(file, 'utf8'));
@@ -119,6 +143,7 @@ async function main() {
     await run(true);
     appliedHash = sha(await fs.readFile(file, 'utf8'));
     expect(appliedHash === sha(afterText), 'accepted edit did not land');
+    expect(scriptedReplies.length === 0, `${scriptedReplies.length} scripted model replies were unused`);
     await fs.mkdir(ARTIFACTS, { recursive: true });
     const evidence = {
       model: CHAT_MODEL,
@@ -137,6 +162,7 @@ async function main() {
     console.log(`rejected ${rejectedHash}`);
     console.log(`applied ${appliedHash}`);
   } finally {
+    globalThis.fetch = originalFetch;
     await fs.rm(root, { recursive: true, force: true });
   }
 }
