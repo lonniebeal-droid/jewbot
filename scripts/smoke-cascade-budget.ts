@@ -1,7 +1,7 @@
 /**
- * Per-task cascade budget. A task with max_steps 30 runs past the old 8-step
- * cap. A task with no budget uses the env default, then the built-in 8 / 180s.
- * Fetch is mocked. No paid APIs.
+ * Per-task cascade budget. A task with max_steps 30 runs all 30 steps and
+ * finishes, instead of failing at the old 8-step cap. A task with no budget
+ * uses the env default, then the built-in 8 / 180s. Fetch is mocked. No paid APIs.
  */
 import * as fs from 'fs';
 import * as os from 'os';
@@ -108,7 +108,7 @@ async function testPerTaskOverridesEnvCap() {
       if (blob.includes('LONG_LANE')) {
         longCalls += 1;
         const observes = (body.messages ?? []).filter((message) => (message.content || '').startsWith('OBSERVE:')).length;
-        if (observes >= 8) return new Response(ndjson('FINAL: long lane finished'), { status: 200 });
+        if (observes >= 29) return new Response(ndjson('FINAL: long lane finished'), { status: 200 });
         return new Response(ndjson(JSON.stringify({ tool: 'get_project_summary', args: {} })), { status: 200 });
       }
       if (blob.includes('TASK_ENV_CAP')) {
@@ -124,7 +124,7 @@ async function testPerTaskOverridesEnvCap() {
       const longTask = tasks.find((task) => task.id === longId);
       const envTask = tasks.find((task) => task.id === shortId);
       expect(!!longTask && !!envTask, 'both tasks loaded');
-      expect(longCalls >= 9, `long lane stopped at ${longCalls} model calls`);
+      expect(longCalls === 30, `long lane stopped at ${longCalls} model calls, wanted 30`);
       expect(longTask.status === 'done', `long lane ${longTask.status} ${longTask.reason || ''}`);
       expect(!(longTask.reason || '').includes('max steps'), longTask.reason || 'long lane was capped');
       expect(longTask.max_steps === 30, `stored max_steps ${longTask.max_steps}`);
@@ -132,7 +132,9 @@ async function testPerTaskOverridesEnvCap() {
       const longReceipt = fs.readFileSync(path.join(root, longTask.receipt || ''), 'utf8');
       expect(longReceipt.includes('max_steps: 30 (per-task override)'), longReceipt);
       expect(longReceipt.includes('max_wall_time_sec: 900 (per-task override)'), longReceipt);
-      expect(longReceipt.includes('### Step 9'), 'receipt recorded the step past the old cap');
+      const stepHeads = longReceipt.match(/### Step \d+/g) || [];
+      expect(stepHeads.length === 30, `receipt recorded ${stepHeads.length} steps, wanted 30`);
+      expect(stepHeads[29] === '### Step 30', stepHeads[29] || 'missing step 30');
       expect(envCalls === 3, `env fallback ran ${envCalls} calls, wanted 3`);
       expect(envTask.status === 'failed', `env task ${envTask.status} ${envTask.reason || ''}`);
       expect((envTask.reason || '').includes('max steps'), envTask.reason || 'env cap reason');
