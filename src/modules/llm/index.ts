@@ -6,11 +6,11 @@ export {
   autostartOllamaOnBoot,
   clearOllamaAutostartFailure,
   LOCAL_OLLAMA_HOST,
+  OLLAMA_FOREIGN_LISTENER,
+  OLLAMA_NOT_STARTED_BY_JEWBOT,
   ollamaAutostartFailure,
   probeTargets,
   resetOllamaAutostartForTests,
-  pidsFromLsof,
-  pidsFromNetstat,
   restartOllamaServe,
 } from './autostart';
 export type { OllamaAutostartOptions, OllamaAutostartResult, OllamaProbeResult, ServeHandle } from './autostart';

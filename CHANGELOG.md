@@ -7,7 +7,7 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 ### Cascade budget and Ollama autostart
 
 - A cascade task may set `max_steps` and `max_wall_time_sec` in `.jewbot/cascade.json`. Absent fields keep the env defaults (`JEWBOT_CASCADE_MAX_STEPS` 8, `JEWBOT_CASCADE_MAX_MS` 180000). The receipt names the budget and whether it was a per-task override or the default.
-- On boot, before module health checks, Jewbot probes local Ollama and the host registry. When `127.0.0.1:11434` is down and `JEWBOT_OLLAMA_AUTOSTART` is not `0`, it starts `ollama serve` in the background (`~/.jewbot/ollama.log`) and polls `/api/tags` until 30 seconds have elapsed. Each probe is limited to the time still left in that budget. Success logs `OLLAMA_AUTOSTART_OK`. Failure marks the Ollama module down with `autostart_failed` and does not block boot. **Restart Ollama** stops the listener on Linux, macOS, and Windows, and reports failure if the port stays busy instead of treating the old server as a new start.
+- On boot, before module health checks, Jewbot probes local Ollama and the host registry. When `127.0.0.1:11434` is down and `JEWBOT_OLLAMA_AUTOSTART` is not `0`, it starts `ollama serve` in the background (`~/.jewbot/ollama.log`) and polls `/api/tags` until 30 seconds have elapsed. Each probe is limited to the time still left in that budget. Success logs `OLLAMA_AUTOSTART_OK`. Failure marks the Ollama module down with `autostart_failed` and does not block boot. **Restart Ollama** stops only the serve process Jewbot started, then launches it again. A process Jewbot did not start is left running, and the Modules panel shows that message.
 
 ### Music release metadata
 

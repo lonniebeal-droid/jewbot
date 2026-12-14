@@ -274,13 +274,15 @@ async function refresh() {
 async function restartOllamaFromPanel() {
   const state = document.getElementById('modulesState');
   if (state) state.textContent = 'restarting ollama…';
+  let note = '';
   try {
     const res = await window.jewbot.restartOllama();
-    if (state && res && res.ok === false && res.reason) state.textContent = res.reason;
+    if (res && res.ok === false && res.reason) note = res.reason;
   } catch (err) {
-    if (state) state.textContent = String(err);
+    note = String(err);
   }
   await refreshModules();
+  if (note && state) state.textContent = note;
 }
 
 async function refreshModules() {

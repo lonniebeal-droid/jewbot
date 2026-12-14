@@ -5,10 +5,12 @@
  * (`~/.jewbot/ollama-hosts.json`, or `JEWBOT_OLLAMA_HOSTS`). Only the local
  * serve is started, and only when `JEWBOT_OLLAMA_AUTOSTART` is not `"0"`.
  * A failed start marks the Ollama module down with `autostart_failed` and
- * does not throw, so boot continues.
+ * does not throw, so boot continues. Restart stops only the pid this module
+ * spawned. A serve it did not start is left running, and the caller gets a
+ * message instead.
  */
 
-import { execFileSync, spawn } from 'child_process';
+import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -18,6 +20,13 @@ import { isLocalOllamaHost, isPaidProviderHost, isRoutableFreeHost, normalizeOll
 export const LOCAL_OLLAMA_HOST = 'http://127.0.0.1:11434';
 const POLL_INTERVAL_MS = 2_000;
 const POLL_BUDGET_MS = 30_000;
+
+/** Restart was asked to stop a serve this process did not launch. */
+export const OLLAMA_NOT_STARTED_BY_JEWBOT = 'Ollama was not started by Jewbot. It was left running.';
+
+/** Our pid was signaled, and something else is still listening. It is not killed. */
+export const OLLAMA_FOREIGN_LISTENER =
+  'Port 11434 is still in use by a process Jewbot did not start. It was left running.';
 
 export interface OllamaProbeResult {
   ok: boolean;
@@ -141,18 +150,30 @@ export async function autostartOllamaOnBoot(options: OllamaAutostartOptions = {}
 }
 
 /**
- * Stop the serve process this module started (and any listener on port 11434
- * when using the default stop hook), then launch it again and refresh the
- * autostart flag. An explicit restart ignores `JEWBOT_OLLAMA_AUTOSTART=0`.
+ * Stop the serve process this module started, then launch it again.
+ * A process Jewbot did not start is not signaled. The result reason is the
+ * message for that case. An explicit restart of our own pid ignores
+ * `JEWBOT_OLLAMA_AUTOSTART=0`.
  */
 export async function restartOllamaServe(options: OllamaAutostartOptions = {}): Promise<OllamaAutostartResult> {
   const hooks = resolveHooks(options);
+  const owned = serveHandle;
+  if (!owned?.pid) {
+    return {
+      attempted: false,
+      ok: false,
+      disabled: false,
+      host: LOCAL_OLLAMA_HOST,
+      models: [],
+      probed: [LOCAL_OLLAMA_HOST],
+      reason: OLLAMA_NOT_STARTED_BY_JEWBOT,
+    };
+  }
   try {
-    hooks.stopServe(serveHandle);
+    hooks.stopServe(owned);
     serveHandle = null;
     const down = await waitUntilDown(hooks);
     if (!down) {
-      autostartFailure = 'autostart_failed';
       return {
         attempted: true,
         ok: false,
@@ -160,7 +181,7 @@ export async function restartOllamaServe(options: OllamaAutostartOptions = {}): 
         host: LOCAL_OLLAMA_HOST,
         models: [],
         probed: [LOCAL_OLLAMA_HOST],
-        reason: 'autostart_failed port still in use',
+        reason: OLLAMA_FOREIGN_LISTENER,
       };
     }
     return await startAndPoll(hooks, [LOCAL_OLLAMA_HOST]);
@@ -383,12 +404,9 @@ function defaultSpawn(): ServeHandle {
 function defaultStop(proc: ServeHandle | null): void {
   const pid = proc?.pid;
   if (pid && pid > 0) signalPid(pid);
-  for (const listener of pidsListeningOn(11434)) {
-    if (listener === pid) continue;
-    signalPid(listener);
-  }
 }
 
+/** Signal one tracked pid. On Unix this is that spawn's process group, not other listeners. */
 function signalPid(pid: number): void {
   if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
   if (process.platform !== 'win32') {
@@ -423,94 +441,3 @@ function defaultLog(line: string): void {
   }
 }
 
-/** Listeners on `port`: `/proc` on Linux, `lsof` on macOS, `netstat` on Windows. */
-function pidsListeningOn(port: number): number[] {
-  if (process.platform === 'darwin') return commandPids('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], pidsFromLsof);
-  if (process.platform === 'win32') return commandPids('netstat', ['-ano'], (text) => pidsFromNetstat(text, port));
-  if (process.platform !== 'linux') return [];
-  const hexPort = port.toString(16).toUpperCase().padStart(4, '0');
-  const inodes = new Set<string>();
-  for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
-    let text = '';
-    try {
-      text = fs.readFileSync(file, 'utf8');
-    } catch {
-      continue;
-    }
-    for (const line of text.split('\n').slice(1)) {
-      const parts = line.trim().split(/\s+/);
-      if (parts.length < 10) continue;
-      const local = parts[1] || '';
-      if (!local.endsWith(`:${hexPort}`)) continue;
-      if (parts[3] !== '0A') continue;
-      const inode = parts[9];
-      if (inode && inode !== '0') inodes.add(inode);
-    }
-  }
-  if (!inodes.size) return [];
-  const pids: number[] = [];
-  let entries: string[] = [];
-  try {
-    entries = fs.readdirSync('/proc');
-  } catch {
-    return [];
-  }
-  for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue;
-    const fdDir = `/proc/${entry}/fd`;
-    let fds: string[] = [];
-    try {
-      fds = fs.readdirSync(fdDir);
-    } catch {
-      continue;
-    }
-    for (const fd of fds) {
-      try {
-        const target = fs.readlinkSync(path.join(fdDir, fd));
-        const match = /^socket:\[(\d+)\]$/.exec(target);
-        if (match && inodes.has(match[1])) {
-          pids.push(Number(entry));
-          break;
-        }
-      } catch {
-        // The fd disappeared while we were reading it.
-      }
-    }
-  }
-  return pids;
-}
-
-/** PIDs from `lsof -t` (one pid per line). */
-export function pidsFromLsof(stdout: string): number[] {
-  const pids = new Set<number>();
-  for (const line of stdout.split('\n')) {
-    const pid = Number(line.trim());
-    if (Number.isInteger(pid) && pid > 0) pids.add(pid);
-  }
-  return [...pids];
-}
-
-/** LISTENING rows from `netstat -ano` whose local address ends at `port`. */
-export function pidsFromNetstat(stdout: string, port: number): number[] {
-  const pids = new Set<number>();
-  const suffix = `:${port}`;
-  for (const line of stdout.split('\n')) {
-    if (!/LISTENING/i.test(line)) continue;
-    const parts = line.trim().split(/\s+/);
-    if (parts.length < 4) continue;
-    const local = parts[1] || '';
-    if (!local.endsWith(suffix)) continue;
-    const pid = Number(parts[parts.length - 1]);
-    if (Number.isInteger(pid) && pid > 0) pids.add(pid);
-  }
-  return [...pids];
-}
-
-function commandPids(command: string, args: string[], parse: (text: string) => number[]): number[] {
-  try {
-    const out = execFileSync(command, args, { encoding: 'utf8', timeout: 2_000, windowsHide: true });
-    return parse(out);
-  } catch {
-    return [];
-  }
-}

@@ -60,6 +60,29 @@ jobs:
           OLLAMA_HOST: http://127.0.0.1:11434
           JEWBOT_ARTIFACTS: e2e-artifacts
         run: npx --yes tsx scripts/e2e-approve.ts
+      - name: Restart the Ollama serve Jewbot started
+        run: |
+          set -euo pipefail
+          # This job started the listener (the install script's service, or the
+          # background serve above). Stop that process here so the next serve is
+          # one Jewbot itself starts. Jewbot is not asked to kill a foreign pid.
+          if command -v systemctl >/dev/null 2>&1; then
+            sudo systemctl stop ollama || true
+          fi
+          if curl -sf --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null; then
+            sudo pkill -x ollama || true
+          fi
+          for _ in $(seq 1 30); do
+            if ! curl -sf --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          if curl -sf --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null; then
+            echo "Port 11434 stayed up. Jewbot was not asked to kill it."
+            exit 1
+          fi
+          npx --yes tsx scripts/smoke-ollama-owned-relaunch.ts
       - uses: actions/upload-artifact@v4
         if: always()
         with:
