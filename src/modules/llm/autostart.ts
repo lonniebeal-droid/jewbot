@@ -7,7 +7,7 @@
  * A failed start marks the Ollama module down with `autostart_failed` and
  * does not throw, so boot continues. Restart stops only the pid this module
  * spawned. A serve it did not start is left running, and the caller gets a
- * message instead.
+ * message instead. When nothing is listening, Restart starts a local serve.
  */
 
 import { spawn } from 'child_process';
@@ -151,24 +151,14 @@ export async function autostartOllamaOnBoot(options: OllamaAutostartOptions = {}
 
 /**
  * Stop the serve process this module started, then launch it again.
- * A process Jewbot did not start is not signaled. The result reason is the
- * message for that case. An explicit restart of our own pid ignores
- * `JEWBOT_OLLAMA_AUTOSTART=0`.
+ * A process Jewbot did not start is not signaled. If that process is still
+ * listening, the result reason says so. If nothing is listening, this starts
+ * a local serve. An explicit restart ignores `JEWBOT_OLLAMA_AUTOSTART=0`.
  */
 export async function restartOllamaServe(options: OllamaAutostartOptions = {}): Promise<OllamaAutostartResult> {
   const hooks = resolveHooks(options);
   const owned = serveHandle;
-  if (!owned?.pid) {
-    return {
-      attempted: false,
-      ok: false,
-      disabled: false,
-      host: LOCAL_OLLAMA_HOST,
-      models: [],
-      probed: [LOCAL_OLLAMA_HOST],
-      reason: OLLAMA_NOT_STARTED_BY_JEWBOT,
-    };
-  }
+  if (!owned?.pid) return restartUnowned(hooks);
   try {
     hooks.stopServe(owned);
     serveHandle = null;
@@ -186,18 +176,52 @@ export async function restartOllamaServe(options: OllamaAutostartOptions = {}): 
     }
     return await startAndPoll(hooks, [LOCAL_OLLAMA_HOST]);
   } catch (err) {
-    autostartFailure = 'autostart_failed';
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      attempted: true,
-      ok: false,
-      disabled: false,
-      host: LOCAL_OLLAMA_HOST,
-      models: [],
-      probed: [LOCAL_OLLAMA_HOST],
-      reason: `autostart_failed ${message}`,
-    };
+    return failedRestart(err);
   }
+}
+
+/** No tracked pid. Leave a live server alone. Start one when the port is down. */
+async function restartUnowned(hooks: ResolvedHooks): Promise<OllamaAutostartResult> {
+  try {
+    if (await localhostUp(hooks)) {
+      return {
+        attempted: false,
+        ok: false,
+        disabled: false,
+        host: LOCAL_OLLAMA_HOST,
+        models: [],
+        probed: [LOCAL_OLLAMA_HOST],
+        reason: OLLAMA_NOT_STARTED_BY_JEWBOT,
+      };
+    }
+    return await startAndPoll(hooks, [LOCAL_OLLAMA_HOST]);
+  } catch (err) {
+    return failedRestart(err);
+  }
+}
+
+async function localhostUp(hooks: ResolvedHooks): Promise<boolean> {
+  try {
+    const timeout = Math.min(REGISTRY_PROBE_MS, hooks.pollBudgetMs);
+    const probe = await hooks.probe(LOCAL_OLLAMA_HOST, timeout);
+    return probe.ok;
+  } catch {
+    return false;
+  }
+}
+
+function failedRestart(err: unknown): OllamaAutostartResult {
+  autostartFailure = 'autostart_failed';
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    attempted: true,
+    ok: false,
+    disabled: false,
+    host: LOCAL_OLLAMA_HOST,
+    models: [],
+    probed: [LOCAL_OLLAMA_HOST],
+    reason: `autostart_failed ${message}`,
+  };
 }
 
 async function startAndPoll(hooks: ResolvedHooks, alreadyProbed: string[]): Promise<OllamaAutostartResult> {

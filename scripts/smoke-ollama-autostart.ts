@@ -279,6 +279,39 @@ async function testRestartLeavesForeignServe() {
   expect(ollamaAutostartFailure() === null, 'a foreign serve does not mark autostart_failed');
 }
 
+async function testRestartStartsWhenNothingIsListening() {
+  resetOllamaAutostartForTests();
+  const time = clock();
+  const logs: string[] = [];
+  let spawned = 0;
+  let stopped = 0;
+  const result = await restartOllamaServe({
+    env: { JEWBOT_OLLAMA_AUTOSTART: '0' },
+    hosts: () => [LOCAL_OLLAMA_HOST],
+    sleep: time.sleep,
+    now: time.now,
+    pollIntervalMs: 2_000,
+    pollBudgetMs: 4_000,
+    probe: async () => {
+      if (spawned === 0) return { ok: false, models: [], error: 'down' };
+      return { ok: true, models: ['qwen2.5-coder:7b'] };
+    },
+    spawnServe: () => {
+      spawned += 1;
+      return handle(11);
+    },
+    stopServe: () => {
+      stopped += 1;
+    },
+    log: (line) => logs.push(line),
+  });
+  expect(stopped === 0, `stop calls ${stopped}`);
+  expect(spawned === 1, `spawned ${spawned}`);
+  expect(result.ok === true && result.attempted === true, `start when down ${JSON.stringify(result)}`);
+  expect(logs.join('\n').includes('OLLAMA_AUTOSTART_OK'), logs.join('\n') || 'missing start log');
+  expect(ollamaAutostartFailure() === null, 'a fresh start is not a failure');
+}
+
 async function testRestartLeavesBusyForeignPort() {
   resetOllamaAutostartForTests();
   await bootOwnedServe(42);
@@ -380,6 +413,7 @@ async function main() {
   await testFailureDoesNotBlockBoot();
   await testRestartOwnedProcess();
   await testRestartLeavesForeignServe();
+  await testRestartStartsWhenNothingIsListening();
   await testRestartLeavesBusyForeignPort();
   await testPollBudgetBoundsSlowTags();
   testWiring();
