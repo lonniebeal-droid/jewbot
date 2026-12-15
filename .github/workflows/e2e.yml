@@ -60,6 +60,42 @@ jobs:
           OLLAMA_HOST: http://127.0.0.1:11434
           JEWBOT_ARTIFACTS: e2e-artifacts
         run: npx --yes tsx scripts/e2e-approve.ts
+      - name: Restart the Ollama serve Jewbot started
+        run: |
+          set -euo pipefail
+          # This job started the listener (the install script's service, or the
+          # background serve above). Stop that process here so the next serve is
+          # one Jewbot itself starts. Jewbot is not asked to kill a foreign pid.
+          if command -v systemctl >/dev/null 2>&1; then
+            sudo systemctl stop ollama || true
+          fi
+          if curl -sf --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null; then
+            sudo pkill -x ollama || true
+          fi
+          for _ in $(seq 1 30); do
+            if ! curl -sf --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          if curl -sf --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null; then
+            echo "Port 11434 stayed up. Jewbot was not asked to kill it."
+            exit 1
+          fi
+          # The installer service runs as User=ollama, so the pulls above live in
+          # that user's store. The serve Jewbot starts runs as this runner.
+          # Share that directory, or /api/tags comes back with no models.
+          shared=""
+          if [ -d /usr/share/ollama/.ollama/models ]; then
+            shared=/usr/share/ollama/.ollama/models
+          fi
+          if [ -n "$shared" ] && [ -d "$shared/manifests" ]; then
+            sudo chmod a+x /usr/share/ollama /usr/share/ollama/.ollama
+            sudo chmod -R a+rX "$shared"
+            export OLLAMA_MODELS="$shared"
+            echo "OLLAMA_MODELS=$OLLAMA_MODELS"
+          fi
+          npx --yes tsx scripts/smoke-ollama-owned-relaunch.ts
       - uses: actions/upload-artifact@v4
         if: always()
         with:

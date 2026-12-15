@@ -9,9 +9,9 @@ import {
   autostartOllamaOnBoot,
   hubOllamaHealth,
   LOCAL_OLLAMA_HOST,
+  OLLAMA_FOREIGN_LISTENER,
+  OLLAMA_NOT_STARTED_BY_JEWBOT,
   ollamaAutostartFailure,
-  pidsFromLsof,
-  pidsFromNetstat,
   resetOllamaAutostartForTests,
   restartOllamaServe,
   type ServeHandle,
@@ -187,8 +187,33 @@ async function testFailureDoesNotBlockBoot() {
   }
 }
 
-async function testRestart() {
+/** Boot path that records the pid Jewbot spawned. Returns that pid. */
+async function bootOwnedServe(pid: number): Promise<void> {
+  const time = clock();
+  let spawned = false;
+  const result = await autostartOllamaOnBoot({
+    env: {},
+    hosts: () => [LOCAL_OLLAMA_HOST],
+    sleep: time.sleep,
+    now: time.now,
+    pollIntervalMs: 2_000,
+    pollBudgetMs: 4_000,
+    probe: async () => {
+      if (!spawned) return { ok: false, models: [], error: 'down' };
+      return { ok: true, models: ['qwen2.5-coder:7b'] };
+    },
+    spawnServe: () => {
+      spawned = true;
+      return handle(pid);
+    },
+    log: () => {},
+  });
+  expect(result.ok === true && result.attempted === true, `owned boot ${JSON.stringify(result)}`);
+}
+
+async function testRestartOwnedProcess() {
   resetOllamaAutostartForTests();
+  await bootOwnedServe(42);
   const stopped: Array<number | undefined> = [];
   const logs: string[] = [];
   const time = clock();
@@ -217,16 +242,81 @@ async function testRestart() {
     },
     log: (line) => logs.push(line),
   });
-  expect(stopped.length === 1, `stop calls ${stopped.length}`);
+  expect(stopped.length === 1 && stopped[0] === 42, `stopped ${stopped.join(',')}`);
   expect(spawned === 1, `restart spawns ${spawned}`);
   expect(result.ok === true, `restart ${JSON.stringify(result)}`);
   expect(logs.join('\n').includes('OLLAMA_AUTOSTART_OK'), logs.join('\n') || 'restart log');
   expect(ollamaAutostartFailure() === null, 'restart success clears the failure flag');
 }
 
-async function testRestartRefusesBusyPort() {
+async function testRestartLeavesForeignServe() {
   resetOllamaAutostartForTests();
   const time = clock();
+  let spawned = 0;
+  let stopped = 0;
+  const result = await restartOllamaServe({
+    env: {},
+    hosts: () => [LOCAL_OLLAMA_HOST],
+    sleep: time.sleep,
+    now: time.now,
+    pollIntervalMs: 2_000,
+    pollBudgetMs: 2_000,
+    probe: async () => ({ ok: true, models: ['foreign'] }),
+    spawnServe: () => {
+      spawned += 1;
+      return handle(5);
+    },
+    stopServe: () => {
+      stopped += 1;
+    },
+    log: () => {},
+  });
+  expect(stopped === 0, `foreign serve was signaled ${stopped} times`);
+  expect(spawned === 0, `spawned while a foreign serve was up (${spawned})`);
+  expect(result.ok === false, 'a foreign serve is not restarted');
+  expect(result.attempted === false, 'a foreign serve is not an attempted kill');
+  expect(result.reason === OLLAMA_NOT_STARTED_BY_JEWBOT, result.reason || 'missing message');
+  expect(ollamaAutostartFailure() === null, 'a foreign serve does not mark autostart_failed');
+}
+
+async function testRestartStartsWhenNothingIsListening() {
+  resetOllamaAutostartForTests();
+  const time = clock();
+  const logs: string[] = [];
+  let spawned = 0;
+  let stopped = 0;
+  const result = await restartOllamaServe({
+    env: { JEWBOT_OLLAMA_AUTOSTART: '0' },
+    hosts: () => [LOCAL_OLLAMA_HOST],
+    sleep: time.sleep,
+    now: time.now,
+    pollIntervalMs: 2_000,
+    pollBudgetMs: 4_000,
+    probe: async () => {
+      if (spawned === 0) return { ok: false, models: [], error: 'down' };
+      return { ok: true, models: ['qwen2.5-coder:7b'] };
+    },
+    spawnServe: () => {
+      spawned += 1;
+      return handle(11);
+    },
+    stopServe: () => {
+      stopped += 1;
+    },
+    log: (line) => logs.push(line),
+  });
+  expect(stopped === 0, `stop calls ${stopped}`);
+  expect(spawned === 1, `spawned ${spawned}`);
+  expect(result.ok === true && result.attempted === true, `start when down ${JSON.stringify(result)}`);
+  expect(logs.join('\n').includes('OLLAMA_AUTOSTART_OK'), logs.join('\n') || 'missing start log');
+  expect(ollamaAutostartFailure() === null, 'a fresh start is not a failure');
+}
+
+async function testRestartLeavesBusyForeignPort() {
+  resetOllamaAutostartForTests();
+  await bootOwnedServe(42);
+  const time = clock();
+  const stopped: Array<number | undefined> = [];
   let spawned = 0;
   const result = await restartOllamaServe({
     env: {},
@@ -240,13 +330,16 @@ async function testRestartRefusesBusyPort() {
       spawned += 1;
       return handle(5);
     },
-    stopServe: () => {},
+    stopServe: (proc) => {
+      stopped.push(proc?.pid);
+    },
     log: () => {},
   });
+  expect(stopped.length === 1 && stopped[0] === 42, `stopped ${stopped.join(',')}`);
   expect(spawned === 0, `spawned while the port was still up (${spawned})`);
-  expect(result.ok === false, 'busy port is not a successful restart');
-  expect(String(result.reason || '').includes('port still in use'), result.reason || 'missing busy-port reason');
-  expect(String(result.reason || '').includes('autostart_failed'), result.reason || 'missing autostart_failed');
+  expect(result.ok === false, 'a port still held by someone else is not a new start');
+  expect(result.reason === OLLAMA_FOREIGN_LISTENER, result.reason || 'missing foreign-listener message');
+  expect(ollamaAutostartFailure() === null, 'a leftover listener is not autostart_failed');
 }
 
 async function testPollBudgetBoundsSlowTags() {
@@ -281,17 +374,6 @@ async function testPollBudgetBoundsSlowTags() {
   expect(time.now() <= 10_000, `clock ran to ${time.now()} past the 10s budget`);
 }
 
-function testListenerParsers() {
-  expect(pidsFromLsof('42\n\nnope\n42\n').join(',') === '42', 'lsof pids');
-  const netstat = [
-    '  TCP    127.0.0.1:1143     0.0.0.0:0      LISTENING       5',
-    '  TCP    127.0.0.1:11434    0.0.0.0:0      LISTENING       9',
-    '  TCP    [::1]:11434        [::]:0         LISTENING       9',
-    '  TCP    127.0.0.1:80       0.0.0.0:0      LISTENING       4',
-  ].join('\n');
-  expect(pidsFromNetstat(netstat, 11434).join(',') === '9', `netstat pids ${pidsFromNetstat(netstat, 11434).join(',')}`);
-}
-
 function testWiring() {
   const root = path.join(__dirname, '..');
   const main = fs.readFileSync(path.join(root, 'src', 'main', 'index.ts'), 'utf8');
@@ -314,18 +396,26 @@ function testWiring() {
   expect(autostart.includes('2_000') && autostart.includes('30_000'), 'poll is 2s up to 30s');
   expect(autostart.includes('OLLAMA_AUTOSTART_OK'), 'success log line');
   expect(autostart.includes('autostart_failed'), 'failure reason');
-  expect(autostart.includes('lsof') && autostart.includes('netstat'), 'macOS and Windows can find the listener');
-  expect(autostart.includes('port still in use'), 'a busy port is a failed restart');
+  expect(autostart.includes(OLLAMA_NOT_STARTED_BY_JEWBOT), 'foreign serve message');
+  expect(!autostart.includes('lsof') && !autostart.includes('netstat'), 'restart does not hunt other listeners');
+  expect(!autostart.includes('pidsListeningOn'), 'restart does not scan port 11434 for pids');
+  const restartFn = renderer.slice(renderer.indexOf('async function restartOllamaFromPanel'));
+  expect(restartFn.includes('let note'), 'restart keeps a message');
+  expect(
+    restartFn.indexOf('await refreshModules()') < restartFn.indexOf('state.textContent = note'),
+    'message stays after the module list refresh',
+  );
 }
 
 async function main() {
   await testDisabled();
   await testSuccessAndHostsFile();
   await testFailureDoesNotBlockBoot();
-  await testRestart();
-  await testRestartRefusesBusyPort();
+  await testRestartOwnedProcess();
+  await testRestartLeavesForeignServe();
+  await testRestartStartsWhenNothingIsListening();
+  await testRestartLeavesBusyForeignPort();
   await testPollBudgetBoundsSlowTags();
-  testListenerParsers();
   testWiring();
   resetOllamaAutostartForTests();
   console.log('smoke-ollama-autostart: PASS');
