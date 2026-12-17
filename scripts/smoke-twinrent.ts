@@ -161,6 +161,7 @@ async function testDraftUsesLocalOllama() {
   const savedModel = process.env.JEWBOT_MODEL;
   delete process.env.OLLAMA_HOST;
   process.env.JEWBOT_MODEL = 'qwen2.5-coder:7b';
+  const root = tempRoot();
   const calls: string[] = [];
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -174,7 +175,7 @@ async function testDraftUsesLocalOllama() {
     return new Response(ndjson('Sunny 2-bedroom. Available June 1. $1400.'), { status: 200 });
   };
   try {
-    const draft = await twinrentDraft('2 bed, $1400, available June 1');
+    const draft = await twinrentDraft('2 bed, $1400, available June 1', undefined, { storeRoot: root });
     expect(draft.refused === false, 'unit facts are drafted');
     expect(draft.published === false, 'draft is not published');
     expect(draft.host === TWINRENT_HOST, `host ${draft.host}`);
@@ -182,6 +183,7 @@ async function testDraftUsesLocalOllama() {
     expect(calls.length === 1, `chat calls ${calls.join(',')}`);
   } finally {
     globalThis.fetch = original;
+    fs.rmSync(root, { recursive: true, force: true });
     if (savedHost === undefined) delete process.env.OLLAMA_HOST;
     else process.env.OLLAMA_HOST = savedHost;
     if (savedModel === undefined) delete process.env.JEWBOT_MODEL;

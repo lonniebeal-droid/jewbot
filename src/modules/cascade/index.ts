@@ -929,6 +929,10 @@ function appendCascadeFile(real: string, input: CascadeEnqueueInput): CascadeTas
   };
   const acceptance = cleanAcceptance(input.acceptance);
   if (acceptance) task.acceptance = acceptance;
+  const maxSteps = cleanBudgetSteps(input.max_steps, true);
+  const maxWallSec = cleanBudgetWallSec(input.max_wall_time_sec, true);
+  if (maxSteps !== undefined) task.max_steps = maxSteps;
+  if (maxWallSec !== undefined) task.max_wall_time_sec = maxWallSec;
   tasks.push(task);
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
