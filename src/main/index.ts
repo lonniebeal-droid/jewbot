@@ -42,6 +42,11 @@ let safety = defaultSafetyConfig(projectRoot);
 let files = new FileWorkspace(projectRoot);
 let editorSession = new EditorSession();
 let composerBatch = new ComposerBatch();
+/**
+ * When on, agent content edits are staged in the Composer for one multi-file
+ * review instead of a single-file Accept card. Nothing is written until Apply.
+ */
+let composerCollectAgentEdits = true;
 let remoteWorkspace: RemoteWorkspace | null = null;
 const backgroundTasks = new Map<string, BackgroundTask>();
 let context = new ContextIndexer(projectRoot);
@@ -632,6 +637,8 @@ app.whenReady().then(async () => {
     return {
       files: composerBatch.files.map((file) => ({
         path: file.path,
+        source: file.source ?? 'editor',
+        created: file.created === true,
         hunks: file.hunks.map((hunk) => ({
           id: hunk.id,
           path: hunk.path,
@@ -656,7 +663,17 @@ app.whenReady().then(async () => {
     return composerView();
   });
 
-  ipcMain.handle('jewbot:composerState', async () => composerView());
+  ipcMain.handle('jewbot:composerState', async () => ({ ...composerView(), collectAgentEdits: composerCollectAgentEdits }));
+
+  ipcMain.handle('jewbot:composerCollect', async (_e, payload: { enabled?: boolean }) => {
+    if (typeof payload?.enabled === 'boolean') composerCollectAgentEdits = payload.enabled;
+    return { ...composerView(), collectAgentEdits: composerCollectAgentEdits };
+  });
+
+  ipcMain.handle('jewbot:composerClear', async () => {
+    composerBatch.clear();
+    return { ...composerView(), collectAgentEdits: composerCollectAgentEdits };
+  });
 
   ipcMain.handle('jewbot:composerDecide', async (_e, payload: { scope?: string; path?: string; id?: string; decision?: 'accept' | 'reject' }) => {
     const decision = payload?.decision === 'reject' ? 'reject' : 'accept';
@@ -983,6 +1000,17 @@ app.whenReady().then(async () => {
       confirmHostKey: (hostReq) => requestHostKey(event.sender, hostReq, ctrl.signal),
       promptSshSecret: (secretReq) => requestSecret(event.sender, secretReq, ctrl.signal),
       confirmEdit: (editReq) => requestEditDecision(event.sender, req.requestId, editReq, ctrl.signal),
+      stageComposerEdit: (stageReq) => {
+        if (!composerCollectAgentEdits) return false;
+        composerBatch.stageAgentEdit(stageReq.path, stageReq.original, stageReq.proposed, stageReq.created);
+        send(event.sender, {
+          requestId: req.requestId,
+          type: 'composer_staged',
+          path: stageReq.path,
+          editId: stageReq.editId,
+        });
+        return true;
+      },
       confirmSecret: (secretReq) =>
         requestOwnerConfirm(
           event.sender,

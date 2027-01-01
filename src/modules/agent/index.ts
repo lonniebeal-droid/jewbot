@@ -75,6 +75,16 @@ export interface DestructiveConfirmRequest {
   category: string;
 }
 
+export interface ComposerStageRequest {
+  editId: string;
+  path: string;
+  original: string;
+  proposed: string;
+  unifiedDiff: string;
+  created: boolean;
+  tool: string;
+}
+
 export interface EditConfirmRequest {
   editId: string;
   path: string;
@@ -132,6 +142,13 @@ export interface AgentDeps {
    * satisfy this gate by setting args.confirmed / args.approved.
    */
   confirmReleaseDone?: (req: ReleaseDoneConfirmRequest) => Promise<boolean>;
+  /**
+   * Composer review for agent edits. When set and it returns true, a proposed
+   * content edit is staged in the composer batch for per-file and per-hunk
+   * review instead of the single-file Accept card, and nothing is written.
+   * Secret paths, deletes, and renames keep their own confirm gates.
+   */
+  stageComposerEdit?: (req: ComposerStageRequest) => boolean;
   /** Fired after a write lands, so the UI can undo that edit id on this workspace. */
   onEditApplied?: (editId: string, workspace: FileWorkspace) => void;
   /**
@@ -521,6 +538,22 @@ export class AgentLoop {
       return `UNCHANGED: ${preview.filePath} already has the proposed contents. Nothing was written.`;
     }
     if (signal?.aborted) return 'REJECTED: cancelled before apply. Nothing was written.';
+
+    if (this.deps.stageComposerEdit && !preview.secret && preview.original !== undefined && preview.proposed !== undefined) {
+      const staged = this.deps.stageComposerEdit({
+        editId: preview.editId,
+        path: preview.filePath,
+        original: preview.original,
+        proposed: preview.proposed,
+        unifiedDiff: preview.unifiedDiff,
+        created: preview.created,
+        tool: tool.name,
+      });
+      if (staged === true) {
+        return `STAGED: ${preview.filePath} is waiting in the Composer review. Nothing was written. The owner accepts or rejects it there, per file or per hunk, and applies the batch.
+${preview.unifiedDiff}`;
+      }
+    }
 
     let accepted = false;
     try {

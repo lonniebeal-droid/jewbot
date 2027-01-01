@@ -233,6 +233,8 @@ Add a "Local-first." line under the title in README.md.
 
 Paths stay inside the open project. `.env` and private keys are refused unless you accept that specific edit (or open the file when the agent tries to read it). `node_modules`, `.git`, and other ignored paths stay closed. A model flag such as `confirmed: true` does not skip Accept.
 
+**Composer review for agent edits.** By default, the desktop chat sends agent content edits to the **Composer** panel instead of one Accept card per file. The agent can propose edits to several files in one run, and each one shows up in Composer marked `(agent)`. Accept or reject each file or each hunk, then press **Apply accepted**. Nothing is written before that. **Undo batch** puts back every file from the last apply, and **Clear batch** drops the staged edits. Uncheck **Review agent edits here** to go back to one Accept card per file. Secret files, deletes, and renames always keep their own confirm step. If a staged file changed on disk before you apply, Composer writes nothing and says so.
+
 ### Project context
 
 Before each agent turn and each chat turn, Jewbot indexes the open folder. The model receives a short tree and, when your question names a file or a symbol, a few matching excerpts. It does not receive the whole repository.
