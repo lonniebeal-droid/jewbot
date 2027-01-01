@@ -526,6 +526,13 @@ function onStreamEvent(ev) {
     askConfirm(command, ev.reason, ev.category).then((ok) => {
       if (confirmId && window.jewbot) window.jewbot.confirmReply({ confirmId, approved: ok === true });
     });
+  } else if (ev.type === 'command_approval_required') {
+    const confirmId = ev.confirmId;
+    askCommandApproval(ev).then((reply) => {
+      if (confirmId && window.jewbot && window.jewbot.commandApprovalReply) {
+        window.jewbot.commandApprovalReply({ confirmId, ...reply });
+      }
+    });
   } else if (ev.type === 'tool_result' && pendingTool) {
     if (pendingTool.dataset.diff === '1') {
       finishDiffCard(pendingTool, ev.observation || '');
@@ -1229,3 +1236,78 @@ if (window.jewbot && window.jewbot.onStreamEvent) {
 } else {
   document.getElementById('status').textContent = 'Open this UI from the Electron app (npm start).';
 }
+
+
+// --- Terminal command approval card and allowlist editor ---
+const cmdApprovalQueue = [];
+let cmdApprovalBusy = false;
+
+function askCommandApproval(ev) {
+  return new Promise((resolve) => {
+    cmdApprovalQueue.push({ ev, resolve });
+    pumpCommandApproval();
+  });
+}
+
+function pumpCommandApproval() {
+  if (cmdApprovalBusy || !cmdApprovalQueue.length) return;
+  cmdApprovalBusy = true;
+  const { ev, resolve } = cmdApprovalQueue.shift();
+  const modal = document.getElementById('cmdApprovalModal');
+  document.getElementById('cmdApprovalCommand').textContent = ev.command || '';
+  document.getElementById('cmdApprovalCwd').textContent = ev.cwd || '';
+  document.getElementById('cmdApprovalHost').textContent = ev.host || 'local';
+  document.getElementById('cmdApprovalReason').textContent = ev.reason || '';
+  document.getElementById('cmdApprovalAllowlistReason').textContent = ev.allowlistReason || '';
+  const prefixInput = document.getElementById('cmdApprovalPrefix');
+  const noteInput = document.getElementById('cmdApprovalNote');
+  prefixInput.value = ev.suggestedPrefix || '';
+  noteInput.value = '';
+  modal.hidden = false;
+  const buttons = {
+    run_once: document.getElementById('cmdApprovalOnce'),
+    always_exact: document.getElementById('cmdApprovalAlwaysExact'),
+    always_prefix: document.getElementById('cmdApprovalAlwaysPrefix'),
+    deny: document.getElementById('cmdApprovalDeny'),
+  };
+  const finish = (action) => {
+    modal.hidden = true;
+    for (const b of Object.values(buttons)) b.onclick = null;
+    cmdApprovalBusy = false;
+    resolve({ action, note: noteInput.value || '', prefix: prefixInput.value || '' });
+    pumpCommandApproval();
+  };
+  for (const [action, button] of Object.entries(buttons)) button.onclick = () => finish(action);
+  buttons.deny.focus();
+}
+
+async function openApprovalSettings() {
+  if (!window.jewbot || !window.jewbot.terminalApprovalGet) return;
+  const settings = await window.jewbot.terminalApprovalGet();
+  document.getElementById('approvalEnabled').checked = settings.enabled !== false;
+  document.getElementById('approvalAllowlist').value = (settings.allowlist || [])
+    .map((e) => (e.match === 'exact' ? 'exact: ' : '') + e.value)
+    .join('\n');
+  document.getElementById('approvalSettingsState').textContent = '';
+  document.getElementById('approvalSettingsModal').hidden = false;
+}
+
+document.getElementById('approvalSettingsOpen').addEventListener('click', () => {
+  openApprovalSettings().catch((err) => console.warn(err));
+});
+document.getElementById('approvalSettingsClose').addEventListener('click', () => {
+  document.getElementById('approvalSettingsModal').hidden = true;
+});
+document.getElementById('approvalSettingsSave').addEventListener('click', async () => {
+  const allowlist = document
+    .getElementById('approvalAllowlist')
+    .value.split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => (/^exact:/i.test(line) ? { match: 'exact', value: line.slice(6).trim() } : { match: 'prefix', value: line }));
+  const res = await window.jewbot.terminalApprovalSave({
+    enabled: document.getElementById('approvalEnabled').checked,
+    allowlist,
+  });
+  document.getElementById('approvalSettingsState').textContent = res && res.ok ? 'Saved to .jewbot/terminal-approval.json' : 'Not saved: ' + ((res && res.reason) || 'error');
+});

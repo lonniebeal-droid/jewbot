@@ -360,6 +360,7 @@ These gates stay on. The model cannot satisfy them by setting `approved`, `confi
 
 - **Spend.** Paid and public LLM hosts are refused. LAN Ollama is only the private ranges and Tailscale `100.64.0.0/10`.
 - **Accept.** A file edit is a diff until you press Accept. Reject writes nothing.
+- **Agent command approval.** In the desktop app, each `run_terminal` and `ssh_exec` command the agent proposes waits for you unless it is on the workspace allowlist in `.jewbot/terminal-approval.json` (defaults: `ls`, `pwd`, `cat`, `git status`, `git diff`, `git log`). The card shows the command, directory, host, and the agent's reason, with Run once, Always allow this exact command, Always allow prefix, and Deny with a note. Chained commands need every part allowlisted, and command substitution never is. Edit the allowlist or turn this off under **Command approval**; off goes back to asking only for destructive commands. Cascade, inbox, and headless runs keep the destructive-only gate.
 - **Destructive command.** `rm -rf`, force-push, reset, clean, and the other listed patterns need the confirm dialog. Cancel is the default.
 - **SSH host key.** The first fingerprint, and any change, waits for Trust this key.
 - **MCP allow.** A server's tool calls do not start until that server's allow toggle is on.

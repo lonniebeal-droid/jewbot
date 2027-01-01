@@ -35,6 +35,12 @@ import { agentFlowVoice, personaSuffix } from '../persona';
 import { readRemoteFile, workspaceFromClient } from '../remote/live';
 import { callConfiguredTool } from '../mcp';
 import { checkShellCommand, issueConfirmation, mutationPreview } from '../safety';
+import {
+  addAllowEntry,
+  checkAllowlist,
+  loadTerminalApproval,
+  suggestPrefix,
+} from '../terminal-approval';
 
 export type AgentStatus = 'idle' | 'planning' | 'acting' | 'observing' | 'done' | 'blocked';
 
@@ -73,6 +79,31 @@ export interface DestructiveConfirmRequest {
   command: string;
   reason: string;
   category: string;
+}
+
+export type CommandApprovalAction = 'run_once' | 'always_exact' | 'always_prefix' | 'deny';
+
+export interface CommandApprovalRequest {
+  command: string;
+  /** Working directory the command runs in. */
+  cwd: string;
+  /** "local" or the SSH target, e.g. "ssh:pi (lonnie@100.64.0.2)". */
+  host: string;
+  /** Why the agent wants to run it, from args.reason when the model gives one. */
+  reason: string;
+  tool: 'run_terminal' | 'ssh_exec';
+  /** Suggested prefix for "Always allow this command prefix". */
+  suggestedPrefix: string;
+  /** Why the allowlist did not match. */
+  allowlistReason: string;
+}
+
+export interface CommandApprovalDecision {
+  action: CommandApprovalAction;
+  /** Optional note from the owner. On Deny it is sent back to the agent. */
+  note?: string;
+  /** Prefix to save for always_prefix. Defaults to suggestedPrefix. */
+  prefix?: string;
 }
 
 export interface EditConfirmRequest {
@@ -132,6 +163,13 @@ export interface AgentDeps {
    * satisfy this gate by setting args.confirmed / args.approved.
    */
   confirmReleaseDone?: (req: ReleaseDoneConfirmRequest) => Promise<boolean>;
+  /**
+   * Owner review of every agent command (run_terminal and ssh_exec) that is not on
+   * the workspace allowlist in .jewbot/terminal-approval.json. Only the desktop
+   * agent sets this. Headless, cascade, and inbox runs leave it unset and keep the
+   * destructive-only gate. Destructive commands still go through confirmDestructive.
+   */
+  approveCommand?: (req: CommandApprovalRequest) => Promise<CommandApprovalDecision>;
   /** Fired after a write lands, so the UI can undo that edit id on this workspace. */
   onEditApplied?: (editId: string, workspace: FileWorkspace) => void;
   /**
@@ -176,10 +214,10 @@ Live tools (paths stay inside the project root; the shell cwd is the project roo
 - rename_file {"tool":"rename_file","args":{"from":"relative/old.txt","to":"relative/new.txt"}}
 - remote_read {"tool":"remote_read","args":{"host":"pi","root":"/home/pi/proj","path":"note.txt"}}
 - remote_write {"tool":"remote_write","args":{"host":"pi","root":"/home/pi/proj","path":"note.txt","content":"full new file text"}}
-- run_terminal {"tool":"run_terminal","args":{"command":"echo hello"}}
+- run_terminal {"tool":"run_terminal","args":{"command":"echo hello","reason":"why you need it"}}
 - ssh_list_hosts {"tool":"ssh_list_hosts","args":{}}
 - ssh_connect {"tool":"ssh_connect","args":{"host":"pi"}}
-- ssh_exec {"tool":"ssh_exec","args":{"host":"pi","command":"uname -a"}}
+- ssh_exec {"tool":"ssh_exec","args":{"host":"pi","command":"uname -a","reason":"why you need it"}}
 - ssh_disconnect {"tool":"ssh_disconnect","args":{"host":"pi"}}
 - fleet_list {"tool":"fleet_list","args":{}}
 - fleet_health {"tool":"fleet_health","args":{}}
@@ -199,7 +237,7 @@ Put the JSON object on its own line. One tool per turn.
 write_file, propose_edit, apply_edit, delete_file, and rename_file show a unified diff and do not change the file until the owner presses Accept. If OBSERVE says REJECTED or UNCHANGED, nothing was written — do not claim it was. You cannot approve your own edit.
 remote_read and remote_write use an already connected allowlisted host. remote_write shows a diff and waits for Accept. Dialing uses the host tailscale_ip when one is saved.
 Secret paths (.env, private keys) are refused until the owner confirms. Do not expect their existing contents in OBSERVE.
-run_terminal streams stdout and stderr back as OBSERVE. You cannot approve your own command.
+run_terminal streams stdout and stderr back as OBSERVE. You cannot approve your own command. In the desktop app the owner reviews each command that is not on the workspace allowlist before it runs; include a short reason. If OBSERVE says DENIED, the command did not run; read the owner note.
 ssh_list_hosts shows configured hosts only. ssh_connect opens one of those hosts. The first connection asks the owner to confirm the host key fingerprint. ssh_exec streams remote stdout and stderr and uses the same destructive-command gate as the local terminal. You cannot approve your own remote command, and you cannot connect to a host that is not configured.
 fleet_list reads ~/.jewbot/fleet.json when that file exists, otherwise localhost plus every host in ~/.jewbot/hosts.json. fleet_health pings local Ollama /api/tags and runs curl -s http://127.0.0.1:11434/api/tags on each allowlisted SSH host. It ignores command, approved, and executionId. Destructive remote commands still need the owner gate, and fleet_health does not send them.
 portfolio_list_gates and portfolio_next_free read .jewbot/portfolio-gates.json in the open project, or the bundled checklist when that file is missing. portfolio_next_free returns the next open gate that is not blocked by an owner or a human. portfolio_mark_gate sets one status (open, blocked, or done) in that file only. It ignores command, approved, executionId, deploy, and root. It does not deploy and it does not pause for a human gate.
@@ -667,6 +705,58 @@ export class AgentLoop {
   }
 
   /**
+   * Review gate for a non-destructive agent command. Returns null to run, or the
+   * observation to hand back when the owner denies it. Inactive when the caller
+   * has no approveCommand (headless, cascade, inbox) or the workspace turned the
+   * feature off.
+   */
+  private async reviewCommand(
+    tool: 'run_terminal' | 'ssh_exec',
+    command: string,
+    args: Record<string, unknown>,
+    host: string,
+    cwd: string,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    if (!this.deps.approveCommand) return null;
+    const root = this.deps.files.projectRoot;
+    const settings = loadTerminalApproval(root);
+    if (!settings.enabled) return null;
+    const verdict = checkAllowlist(command, settings.allowlist);
+    if (verdict.allowed) return null;
+    if (signal?.aborted) return 'BLOCKED: cancelled before execution.';
+    const modelReason = typeof args.reason === 'string' ? args.reason.trim().slice(0, 500) : '';
+    let decision: CommandApprovalDecision;
+    try {
+      decision = await this.deps.approveCommand({
+        command,
+        cwd,
+        host,
+        reason: modelReason || 'The agent did not give a reason.',
+        tool,
+        suggestedPrefix: suggestPrefix(command),
+        allowlistReason: verdict.reason,
+      });
+    } catch {
+      decision = { action: 'deny' };
+    }
+    if (signal?.aborted) return 'BLOCKED: cancelled before execution.';
+    const action = decision && decision.action;
+    if (action === 'run_once') return null;
+    if (action === 'always_exact') {
+      addAllowEntry(root, { match: 'exact', value: command.trim() });
+      return null;
+    }
+    if (action === 'always_prefix') {
+      const prefix = (typeof decision.prefix === 'string' && decision.prefix.trim()) || suggestPrefix(command);
+      addAllowEntry(root, { match: 'prefix', value: prefix });
+      return null;
+    }
+    const note = decision && typeof decision.note === 'string' ? decision.note.trim().slice(0, 1000) : '';
+    return `DENIED: the owner did not approve this command, so it was not executed.${note ? ` Owner note: ${note}` : ''} Do not retry the same command unless the owner asks.`;
+  }
+
+  /**
    * Runs `run_terminal` only after the safety gate. Yields stdout/stderr chunks
    * as they arrive, then returns the observation text for the model.
    * `args.approved` and `args.executionId` from the model are ignored.
@@ -698,6 +788,11 @@ export class AgentLoop {
         return `BLOCKED: command was not executed. ${why} The owner did not confirm. Do not retry unless the owner asks.`;
       }
       if (!decision.ok) executionId = issueConfirmation(command).executionId;
+    }
+
+    if (decision.ok && !preview) {
+      const denied = await this.reviewCommand('run_terminal', command, tool.args, 'local', this.deps.files.projectRoot, signal);
+      if (denied) return denied;
     }
 
     if (signal?.aborted) return 'BLOCKED: cancelled before execution.';
@@ -902,6 +997,22 @@ export class AgentLoop {
    * Runs ssh_exec only after the same destructive-command gate as the local terminal.
    * args.approved and args.executionId from the model are ignored.
    */
+  private describeSshTarget(host: string): string {
+    try {
+      const session = this.deps.ssh.listSessions().find((x) => x.name === host || x.sessionId === host || x.host === host);
+      if (session) return `ssh:${session.name} (${session.username}@${session.host}:${session.port})`;
+      const cfg = this.deps.ssh.listHosts().find((h) => h.name === host);
+      if (cfg) return `ssh:${host} (${cfg.username}@${cfg.host}:${cfg.port})`;
+    } catch {
+      /* fall through */
+    }
+    return `ssh:${host}`;
+  }
+
+  private remoteCwd(host: string): string {
+    return `(remote login directory on ${host})`;
+  }
+
   private async *observeSsh(
     tool: AgentToolCall,
     signal?: AbortSignal,
@@ -925,6 +1036,9 @@ export class AgentLoop {
         return `BLOCKED: command was not executed. ${decision.reason} The owner did not confirm. Do not retry unless the owner asks.`;
       }
       executionId = issueConfirmation(command).executionId;
+    } else {
+      const denied = await this.reviewCommand('ssh_exec', command, tool.args, this.describeSshTarget(host), this.remoteCwd(host), signal);
+      if (denied) return denied;
     }
     if (signal?.aborted) return 'BLOCKED: cancelled before execution.';
 
