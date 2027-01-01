@@ -194,6 +194,8 @@ contextBridge.exposeInMainWorld('jewbot', {
     ipcRenderer.invoke('jewbot:composerDecide', payload),
   composerApply: () => ipcRenderer.invoke('jewbot:composerApply'),
   composerUndo: () => ipcRenderer.invoke('jewbot:composerUndo'),
+  composerCollect: (enabled: boolean) => ipcRenderer.invoke('jewbot:composerCollect', { enabled }),
+  composerClear: () => ipcRenderer.invoke('jewbot:composerClear'),
   gitRun: (payload: { action: string; args?: string[]; executionId?: string }) => ipcRenderer.invoke('jewbot:gitRun', payload),
   gitConfirm: (payload: { action: 'push' | 'reset' | 'clean'; args?: string[] }) => ipcRenderer.invoke('jewbot:gitConfirm', payload),
   gitSuggest: () => ipcRenderer.invoke('jewbot:gitSuggest') as Promise<{ message: string; error?: string }>,
