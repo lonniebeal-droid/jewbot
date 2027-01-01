@@ -4,6 +4,15 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 
 ## 0.6.0 (unreleased)
 
+### Terminal command approval
+
+- In the desktop app, every command the agent wants to run with `run_terminal` or `ssh_exec` waits for the owner unless it is on the workspace allowlist. The card shows the command, the working directory, the host (`local` or the SSH target), and the agent's reason (`args.reason`). Actions: **Run once**, **Always allow this exact command**, **Always allow prefix** (editable prefix), and **Deny** with an optional note that goes back to the agent as `DENIED: ... Owner note: ...`. No answer, Stop, or a 10 minute timeout denies.
+- The allowlist is saved per workspace in `.jewbot/terminal-approval.json` and can be edited from **Command approval** in the Modules panel. Defaults: `ls`, `pwd`, `cat`, `git status`, `git diff`, `git log` (prefixes). A chained command (`;`, `&&`, `||`, `|`, `&`, newlines, subshells) is allowlisted only when every part is. Command substitution (`$(...)`, backticks, `<(...)`), redirects, background jobs, env assignments, wrappers such as `sudo`, and write-capable flags such as `git diff --output` never match.
+- Destructive commands and file-changing commands (`rm`, `mv`, ...) keep their existing confirm dialog. The allowlist never skips it.
+- Headless, cascade, and inbox runs have no approval card and keep the destructive-only gate. The terminal and SSH panels run commands the owner typed, so they are unchanged.
+- Unchecking "Ask before every agent command" in **Command approval** (`"enabled": false`) restores the old destructive-only behavior. Default is on.
+- `npm run test:terminal-approval` covers the matcher, the store, both agent tools, deny notes, always-allow, the destructive gate, the off switch, and headless runs.
+
 ### Composer review for multi-file agent edits
 
 - In the desktop chat, agent content edits (`write_file`, `apply_edit`, `propose_edit`) are staged in the Composer panel instead of stopping at one Accept card per file. The agent gets a `STAGED` observation and can keep proposing edits to other files. Nothing is written until **Apply accepted**.

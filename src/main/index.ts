@@ -30,7 +30,19 @@ import { remoteCommand } from '../modules/remote';
 import { renderGitCommand, runGit, suggestCommitMessage, type GitAction } from '../modules/git';
 import type { InlineProposal } from '../modules/editor';
 import { ContextIndexer } from '../modules/context';
-import { AgentLoop, AgentStreamEvent, DestructiveConfirmRequest, EditConfirmRequest } from '../modules/agent';
+import {
+  AgentLoop,
+  AgentStreamEvent,
+  CommandApprovalDecision,
+  CommandApprovalRequest,
+  DestructiveConfirmRequest,
+  EditConfirmRequest,
+} from '../modules/agent';
+import {
+  loadTerminalApproval,
+  saveTerminalApproval,
+  type AllowEntry,
+} from '../modules/terminal-approval';
 import { loadSession, saveSession, type PendingApproval, type PersistedSession, type SessionMessage } from '../modules/session/store';
 import { CascadeAgentOutcome, CascadeRunner, CascadeTask } from '../modules/cascade';
 import { assertLocalSpendOnly, defaultSafetyConfig, issueConfirmation, SafetyDecision } from '../modules/safety';
@@ -65,6 +77,7 @@ const inflight = new Map<string, AbortController>();
 const pendingConfirms = new Map<string, (approved: boolean) => void>();
 const pendingEdits = new Map<string, (accepted: boolean, why?: 'shutdown') => void>();
 const pendingHostKeys = new Map<string, (approved: boolean) => void>();
+const pendingCommandApprovals = new Map<string, (decision: CommandApprovalDecision) => void>();
 const pendingSecrets = new Map<string, (secret: string | null) => void>();
 const undoTargets = new Map<string, FileWorkspace>();
 let uiSshExecs: string[] = [];
@@ -997,6 +1010,8 @@ app.whenReady().then(async () => {
       voice: 'based-default',
       confirmDestructive: (confirmReq) =>
         requestOwnerConfirm(event.sender, req.requestId, confirmReq, ctrl.signal),
+      approveCommand: (approvalReq) =>
+        requestCommandApproval(event.sender, req.requestId, approvalReq, ctrl.signal),
       confirmHostKey: (hostReq) => requestHostKey(event.sender, hostReq, ctrl.signal),
       promptSshSecret: (secretReq) => requestSecret(event.sender, secretReq, ctrl.signal),
       confirmEdit: (editReq) => requestEditDecision(event.sender, req.requestId, editReq, ctrl.signal),
@@ -1100,6 +1115,38 @@ app.whenReady().then(async () => {
     const finish = pendingConfirms.get(reply.confirmId);
     if (!finish) return;
     finish(reply.approved);
+  });
+
+  ipcMain.on('jewbot:commandApprovalReply', (_event, payload: unknown) => {
+    if (!payload || typeof payload !== 'object') return;
+    const reply = payload as { confirmId?: unknown; action?: unknown; note?: unknown; prefix?: unknown };
+    if (typeof reply.confirmId !== 'string') return;
+    const finish = pendingCommandApprovals.get(reply.confirmId);
+    if (!finish) return;
+    const action = reply.action;
+    finish({
+      action: action === 'run_once' || action === 'always_exact' || action === 'always_prefix' ? action : 'deny',
+      note: typeof reply.note === 'string' ? reply.note.slice(0, 1000) : undefined,
+      prefix: typeof reply.prefix === 'string' ? reply.prefix.slice(0, 400) : undefined,
+    });
+  });
+
+  ipcMain.handle('jewbot:terminalApprovalGet', async () => loadTerminalApproval(projectRoot));
+
+  ipcMain.handle('jewbot:terminalApprovalSave', async (_event, payload: unknown) => {
+    if (!payload || typeof payload !== 'object') return { ok: false, reason: 'Invalid settings' };
+    const req = payload as { enabled?: unknown; allowlist?: unknown };
+    const allowlist: AllowEntry[] = Array.isArray(req.allowlist)
+      ? req.allowlist
+          .filter((e): e is AllowEntry => !!e && typeof e === 'object')
+          .map((e) => ({ match: e.match === 'exact' ? 'exact' : 'prefix', value: String(e.value ?? '') }))
+      : loadTerminalApproval(projectRoot).allowlist;
+    try {
+      const saved = saveTerminalApproval(projectRoot, { enabled: req.enabled !== false, allowlist });
+      return { ok: true, ...saved, path: '.jewbot/terminal-approval.json' };
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
   });
 
   ipcMain.on('jewbot:editReply', (_event, payload: unknown) => {
@@ -1609,6 +1656,50 @@ function requestEditDecision(
       created: req.created,
       secret: req.secret,
       tool: req.tool,
+    });
+  });
+}
+
+/**
+ * Ask the owner to review one agent command. No answer, a closed window, a
+ * cancel, or the timeout all deny. The renderer shows command, cwd, host, reason.
+ */
+function requestCommandApproval(
+  sender: WebContents,
+  requestId: string,
+  req: CommandApprovalRequest,
+  signal: AbortSignal,
+): Promise<CommandApprovalDecision> {
+  const confirmId = randomUUID();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (decision: CommandApprovalDecision) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      pendingCommandApprovals.delete(confirmId);
+      signal.removeEventListener('abort', onAbort);
+      resolve(decision);
+    };
+    const onAbort = () => finish({ action: 'deny' });
+    const timer = setTimeout(() => finish({ action: 'deny', note: 'No answer from the owner (timed out).' }), 10 * 60 * 1000);
+    pendingCommandApprovals.set(confirmId, finish);
+    if (signal.aborted || sender.isDestroyed()) {
+      finish({ action: 'deny' });
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    send(sender, {
+      requestId,
+      type: 'command_approval_required',
+      confirmId,
+      command: req.command,
+      cwd: req.cwd,
+      host: req.host,
+      reason: req.reason,
+      tool: req.tool,
+      suggestedPrefix: req.suggestedPrefix,
+      allowlistReason: req.allowlistReason,
     });
   });
 }

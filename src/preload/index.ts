@@ -131,6 +131,11 @@ contextBridge.exposeInMainWorld('jewbot', {
   terminalRun: (command: string) => ipcRenderer.invoke('jewbot:terminalRun', command),
   confirmReply: (payload: { confirmId: string; approved: boolean }) => ipcRenderer.send('jewbot:confirmReply', payload),
   editReply: (payload: { editId: string; accepted: boolean }) => ipcRenderer.send('jewbot:editReply', payload),
+  commandApprovalReply: (payload: { confirmId: string; action: string; note?: string; prefix?: string }) =>
+    ipcRenderer.send('jewbot:commandApprovalReply', payload),
+  terminalApprovalGet: () => ipcRenderer.invoke('jewbot:terminalApprovalGet'),
+  terminalApprovalSave: (payload: { enabled: boolean; allowlist: Array<{ match: string; value: string }> }) =>
+    ipcRenderer.invoke('jewbot:terminalApprovalSave', payload),
   editUndo: (editId: string) =>
     ipcRenderer.invoke('jewbot:editUndo', editId) as Promise<{ ok: boolean; filePath?: string; action?: string; reason?: string }>,
   onTerminalEvent: (cb: (ev: TerminalPanelEvent) => void) => {

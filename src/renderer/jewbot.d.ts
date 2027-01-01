@@ -94,6 +94,12 @@ declare global {
       terminalRun: (command: string) => Promise<unknown>;
       confirmReply: (payload: { confirmId: string; approved: boolean }) => void;
       editReply: (payload: { editId: string; accepted: boolean }) => void;
+      commandApprovalReply: (payload: { confirmId: string; action: string; note?: string; prefix?: string }) => void;
+      terminalApprovalGet: () => Promise<{ enabled: boolean; allowlist: Array<{ match: 'exact' | 'prefix'; value: string }> }>;
+      terminalApprovalSave: (payload: {
+        enabled: boolean;
+        allowlist: Array<{ match: 'exact' | 'prefix'; value: string }>;
+      }) => Promise<{ ok: boolean; reason?: string; enabled?: boolean; allowlist?: Array<{ match: 'exact' | 'prefix'; value: string }> }>;
       editUndo: (editId: string) => Promise<{ ok: boolean; filePath?: string; action?: string; reason?: string }>;
       onTerminalEvent: (cb: (ev: TerminalPanelEvent) => void) => () => void;
       contextSummary: () => Promise<unknown>;
