@@ -280,6 +280,23 @@ export class FileWorkspace {
     });
   }
 
+  /**
+   * Undo of a composer apply that created the file: remove it again, but only
+   * while it still holds exactly the text that apply wrote.
+   */
+  async removeCreated(rel: string, written: string): Promise<void> {
+    const abs = await this.resolveInside(rel);
+    const relFromRoot = await this.canonicalRel(abs);
+    const display = toPosix(relFromRoot);
+    const access = await this.classify(relFromRoot, false);
+    if (access === 'blocked') throw new Error(`Refusing to delete ${display}`);
+    const current = await readExistingFile(abs, display);
+    if (!current.exists || current.text !== written) {
+      throw new Error(`File changed since the edit was applied: ${display}`);
+    }
+    await fs.unlink(abs);
+  }
+
   /** Diff of a delete. Does not unlink. */
   async previewRemove(rel: string): Promise<DiffPreview> {
     const original = await this.read(rel);

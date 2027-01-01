@@ -230,6 +230,11 @@
           <button class="secondary" id="composerAdd" type="button">Add editor buffer</button>
           <button id="composerApply" type="button">Apply accepted</button>
           <button class="secondary" id="composerUndo" type="button">Undo batch</button>
+          <button class="secondary" id="composerClear" type="button">Clear batch</button>
+        </div>
+        <div class="row">
+          <label class="muted"><input type="checkbox" id="composerCollect" checked /> Review agent edits here (per file and per hunk) instead of one Accept card per file</label>
+          <span class="muted" id="composerStatus"></span>
         </div>
         <div id="composerList"></div>
       </div>

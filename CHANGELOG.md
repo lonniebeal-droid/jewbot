@@ -4,6 +4,16 @@ All notable changes to Jewbot are listed here. The packaged app version comes fr
 
 ## 0.6.0 (unreleased)
 
+### Composer review for multi-file agent edits
+
+- In the desktop chat, agent content edits (`write_file`, `apply_edit`, `propose_edit`) are staged in the Composer panel instead of stopping at one Accept card per file. The agent gets a `STAGED` observation and can keep proposing edits to other files. Nothing is written until **Apply accepted**.
+- Staged agent edits are reviewed per file or per hunk, like editor-buffer entries. A second proposal for the same path replaces the earlier staged one. **Clear batch** drops every staged file without touching the disk.
+- The **Review agent edits here** checkbox is on by default. Turning it off brings back the single-file Accept card.
+- Secret paths, deletes, renames, cascade tasks, and headless runs keep their existing gates. They are not staged.
+- Apply checks every accepted file first and writes nothing if a file changed on disk after it was staged. Undo refuses to overwrite a file edited after the batch was applied, and undo of a file the batch created removes that file again.
+- Composer hunks are applied by line position from the diff. Before, hunks were matched by text, so a pure insertion landed at the top of the file, a repeated line could be changed in the wrong place, a file with no trailing newline failed to apply, and a new file lost its trailing newline.
+- `npm run test:composer-agent` covers staging across three files, per-hunk review, new files and their undo, restaging, the stale-file guard, the toggle, secret paths, deletes, and the hunk edge cases.
+
 ### Cascade budget and Ollama autostart
 
 - A cascade task may set `max_steps` and `max_wall_time_sec` in `.jewbot/cascade.json`. Absent fields keep the env defaults (`JEWBOT_CASCADE_MAX_STEPS` 8, `JEWBOT_CASCADE_MAX_MS` 180000). The receipt names the budget and whether it was a per-task override or the default.
